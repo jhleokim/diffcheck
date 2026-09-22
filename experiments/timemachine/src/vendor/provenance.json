@@ -1,0 +1,26 @@
+{
+  "name": "JSZip",
+  "version": "3.10.1",
+  "licenseChoice": "MIT",
+  "downloadedOn": "2026-09-22",
+  "files": {
+    "jszip-3.10.1.min.js": {
+      "url": "https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js",
+      "sha256": "acc7e41455a80765b5fd9c7ee1b8078a6d160bbbca455aeae854de65c947d59e"
+    },
+    "LICENSE": {
+      "url": "https://raw.githubusercontent.com/Stuk/jszip/v3.10.1/LICENSE.markdown",
+      "sha256": "566c953c6090b1218ca6217dd7359d45dde46581968586dc607d59a78af6a9c4"
+    },
+    "PAKO-LICENSE": {
+      "url": "https://raw.githubusercontent.com/nodeca/pako/1.0.11/LICENSE",
+      "sha256": "a04665b3b2de56c66730c1f720f528175739e4104f79073614aa611da1e85539"
+    }
+  },
+  "notes": [
+    "Unmodified CDN distribution; upstream JSZip and pako banners preserved.",
+    "JSZip offers MIT or GPLv3; this distribution elects MIT. Full official JSZip license is preserved.",
+    "PAKO-LICENSE preserves the MIT notice for the bundled pako dependency.",
+    "License/provenance URLs are documentation only, never browser fetch targets."
+  ]
+}

@@ -1,130 +1,11 @@
 const DATA = __DATA__;
 const $ = id => document.getElementById(id);
 
-/* ═══ 1. 정렬 엔진 — 순서 보존 전역 정렬(Needleman-Wunsch) ═══
-   탐욕적 매칭은 조항 하나를 잘못 붙이면 그 뒤가 줄줄이 밀린다.
-   NW는 전체 점수를 최적화하므로 그 연쇄가 생기지 않는다. */
-/* 유사도 — 문자 n-gram을 쓴다.
-   어절 토큰은 한국어 조사 때문에 무너진다: `관할법원` ↔ `관할법원의 특례` 가 0.000이 나온다.
-   형태소 분석기 없이 n-gram으로 우회한다. 제목은 길이 비대칭(본문 415자 vs 특약 82자)에
-   강하도록 코사인 대신 포함도를 쓴다. */
-function ngrams(s,n){ s=(s||"").replace(/\s+/g,""); const m=new Map();
-  for(let i=0;i+n<=s.length;i++){const g=s.slice(i,i+n); m.set(g,(m.get(g)||0)+1);} return m; }
-function cos(a,b){ let d=0,na=0,nb=0;
-  for(const v of a.values()) na+=v*v;
-  for(const [k,v] of b){ nb+=v*v; const x=a.get(k); if(x) d+=x*v; }
-  return (na&&nb)? d/Math.sqrt(na*nb) : 0; }
-function contain(a,b){ let hit=0,tot=0; const [sm,lg]= a.size<=b.size ? [a,b] : [b,a];
-  for(const [k,v] of sm){ tot+=v; if(lg.has(k)) hit+=v; } return tot? hit/tot : 0; }
-
-/* 특약·승계계약서는 본문 조를 명시적으로 인용한다 ("신탁계약 제11조에도 불구하고").
-   그 인용이 있으면 가장 확실한 근거이므로 점수를 올린다. */
-const RE_REF=/(?:신탁계약|본\s*계약|원\s*계약|원\s*도급계약)\s*제\s*(\d+)\s*조/g;
-function refs(a){ if(a._r) return a._r;
-  a._r=new Set([...(a.text||"").matchAll(RE_REF)].map(m=>+m[1])); return a._r; }
-function artNo(a){ const m=/제(\d+)조/.exec(a.label||""); return m? +m[1] : null; }
-
-function sim(a,b){
-  a._t=a._t||ngrams(a.title,2); b._t=b._t||ngrams(b.title,2);
-  a._b=a._b||ngrams(a.text,3);  b._b=b._b||ngrams(b.text,3);
-  const na=artNo(a), bonus=(na!==null && refs(b).has(na)) ? 0.5 : 0;
-  return Math.min(1, bonus + 0.35*contain(a._t,b._t) + 0.65*cos(a._b,b._b));
-}
-const GAP=0.40, FLOOR=0.25;
-function align(A,B){
-  const n=A.length,m=B.length;
-  const S=Array.from({length:n+1},()=>new Float64Array(m+1));
-  const P=Array.from({length:n+1},()=>new Uint8Array(m+1));
-  for(let i=1;i<=n;i++){S[i][0]=S[i-1][0]-GAP;P[i][0]=2;}
-  for(let j=1;j<=m;j++){S[0][j]=S[0][j-1]-GAP;P[0][j]=3;}
-  const SIM=Array.from({length:n},()=>new Float64Array(m));
-  for(let i=0;i<n;i++)for(let j=0;j<m;j++)SIM[i][j]=sim(A[i],B[j]);
-  for(let i=1;i<=n;i++)for(let j=1;j<=m;j++){
-    const dg=S[i-1][j-1]+SIM[i-1][j-1],up=S[i-1][j]-GAP,lf=S[i][j-1]-GAP;
-    if(dg>=up&&dg>=lf){S[i][j]=dg;P[i][j]=1;}
-    else if(up>=lf){S[i][j]=up;P[i][j]=2;}else{S[i][j]=lf;P[i][j]=3;}
-  }
-  const out=[];let i=n,j=m;
-  while(i>0||j>0){
-    const p=(i>0&&j>0)?P[i][j]:(i>0?2:3);
-    if(p===1){const s=SIM[i-1][j-1];
-      if(s<FLOOR){out.push({L:A[i-1],R:null,score:0});out.push({L:null,R:B[j-1],score:0});}
-      else out.push({L:A[i-1],R:B[j-1],score:s});
-      i--;j--;
-    }else if(p===2){out.push({L:A[i-1],R:null,score:0});i--;}
-    else{out.push({L:null,R:B[j-1],score:0});j--;}
-  }
-  out.reverse();
-  return out.map(r=>{
-    let status;
-    if(!r.R)status="deleted"; else if(!r.L)status="inserted";
-    else if(r.L.title!==r.R.title||r.L.text!==r.R.text)status="edited";
-    else if(r.L.label!==r.R.label)status="moved"; else status="same";
-    const o={...r,status};
-    if(r.L&&r.R){const d=wdiff(r.L.text,r.R.text);o.lh=d[0];o.rh=d[1];}
-    return o;
-  });
-}
-function esc(s){return s.replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));}
-function wdiff(a,b){
-  const at=a.match(/\S+|\s+/g)||[],bt=b.match(/\S+|\s+/g)||[];
-  const n=at.length,m=bt.length;
-  const D=Array.from({length:n+1},()=>new Uint32Array(m+1));
-  for(let i=n-1;i>=0;i--)for(let j=m-1;j>=0;j--)
-    D[i][j]=at[i]===bt[j]?D[i+1][j+1]+1:Math.max(D[i+1][j],D[i][j+1]);
-  let i=0,j=0,ah="",bh="",da="",db="";
-  const flush=()=>{ if(da)ah+="<del>"+esc(da)+"</del>"; if(db)bh+="<ins>"+esc(db)+"</ins>"; da=db=""; };
-  while(i<n&&j<m){
-    if(at[i]===bt[j]){flush();ah+=esc(at[i]);bh+=esc(bt[j]);i++;j++;}
-    else if(D[i+1][j]>=D[i][j+1]){da+=at[i++];}
-    else{db+=bt[j++];}
-  }
-  while(i<n)da+=at[i++];
-  while(j<m)db+=bt[j++];
-  flush();
-  return[ah,bh];
-}
-
-/* ═══ 2. 조문 파서 — 붙여넣기·드롭한 텍스트를 조 단위로 ═══
-   조 제목 정규식만으로는 두 군데서 무너진다.
-     (1) 특약·승계계약서는 본문 조를 「신탁계약 제15조(분양)에도 불구하고」처럼 제목까지 붙여 인용한다.
-         그대로 두면 인용문이 조 제목으로 잡혀 없는 조가 생긴다.
-     (2) PDF에서 뽑은 텍스트는 줄바꿈이 아무 데나 들어가, 문장 중간의 「제22조」가 줄머리에 놓인다.
-   그래서 ① 인용 접두어 뒤의 히트는 버리고 ② 번호가 역행하면 버리고 ③ 인식 결과를 warn으로 돌려준다.
-   제목 없는 계약서(제1조 목적)는 제목 있는 조가 3개 미만일 때만 폴백으로 처리한다 —
-   실물 PDF에서 제목 없는 히트를 같이 인정했더니 28조 문서가 18조로 줄었다. */
-const RE_TITLED=/제\s*(\d+)\s*조(?:의\s*(\d+))?\s*\(([^)\n]{1,60})\)/g;
-const RE_BARE  =/제\s*(\d+)\s*조(?:의\s*(\d+))?(?![\s(]*\()/g;
-const RE_CITE  =/(?:신탁계약|본\s*계약|이\s*계약|원\s*계약|원\s*도급계약|동\s*계약|같은\s*법|이\s*법|위)\s*$/;
-
-function scanArticles(t, re, needLineStart, warn){
-  const out=[]; let m, last=0; re.lastIndex=0;
-  while((m=re.exec(t))!==null){
-    const no=+m[1], sub=m[2]?+m[2]:0, title=(m[3]||"").trim();
-    const before=t.slice(Math.max(0,m.index-12), m.index);
-    if(RE_CITE.test(before)){ warn.push(`다른 계약서 인용으로 보아 제외 — 제${no}조${title?`(${title})`:""}`); continue; }
-    if(needLineStart && !/(^|\n)[ \t]*$/.test(before)) continue;
-    if(no<last || (no===last && !sub)){ warn.push(`번호가 역행하여 제외 — 제${no}조${title?`(${title})`:""}`); continue; }
-    last=no; out.push({at:m.index, len:m[0].length, no, sub, title});
-  }
-  return out;
-}
-function parseArticles(raw){
-  let t=raw.replace(/\r/g,"");
-  if(/<[a-z][\s\S]*>/i.test(t)){const d=document.createElement("div");d.innerHTML=t;t=d.textContent;}
-  const warn=[];
-  let hits=scanArticles(t, RE_TITLED, false, warn);
-  if(hits.length<3){ warn.length=0; hits=scanArticles(t, RE_BARE, true, warn); }
-  if(!hits.length)return Object.assign([],{warn});
-  const arts=hits.map((h,k)=>({
-    label:`제${h.no}조`+(h.sub?`의${h.sub}`:""),
-    title:h.title,
-    text:t.slice(h.at+h.len, k+1<hits.length?hits[k+1].at:t.length).replace(/\s+/g," ").trim().slice(0,1400)
-  }));
-  const max=hits[hits.length-1].no;
-  if(arts.length<max)warn.push(`마지막 조가 제${max}조인데 ${arts.length}개만 인식됐습니다 — 누락 가능`);
-  return Object.assign(arts,{warn});
-}
+const {sim,align,alignOverride,esc,wdiff,parseArticles,scanBlanks,scanRefs,scanScope,delegated,buildReview}=DiffcheckCore;
+const W=DiffcheckWorkspace;
+let workspace=W.create(DATA), localStore=null, storageProblem="", ready=false;
+try { localStore=window.localStorage; const saved=W.load(localStore); if(saved)workspace=saved; }
+catch(e){ storageProblem=e.message;localStore=null; }
 
 /* ═══ 계약서 파일 판독 — hwpx / docx는 ZIP+XML이라 JSZip으로 직접 연다 ═══ */
 function xmlText(xml, tag, paraEnd){
@@ -142,7 +23,7 @@ function xmlText(xml, tag, paraEnd){
 }
 function needZip(){
   if(typeof JSZip==="undefined"){
-    const e=new Error("압축 해제 모듈(JSZip)을 불러오지 못했습니다. 네트워크가 차단된 환경이면 hwpx·docx 판독과 .docx 추출을 쓸 수 없습니다.");
+    const e=new Error("내장 압축 모듈이 누락되었습니다. 파일을 다시 빌드하거나 정상 배포본을 사용하세요. 인터넷 연결은 필요하지 않습니다.");
     e.title="모듈 로드 실패"; e.guide=true; throw e;
   }
 }
@@ -177,67 +58,57 @@ async function readContract(file){
 }
 
 /* ═══ 3. 상태 ═══ */
-let SETI=0, VS=[];
-let L=0, R=1, hover=-1, opened=new Set(), tab="hist", merge=new Map(), rows=[]
-let checkSide=null;   // 문서 점검 탭이 보는 쪽 — 세트를 바꾸면 모드에 맞게 다시 정한다
+let SETI=workspace.activeSet, VS=[];
+let L=0,R=1,hover=-1,opened=new Set(),tab="hist",merge=new Map(),rows=[],checkSide=null;
+let pendingRestore=null;
+function pairKey(){return JSON.stringify([VS[L].id,VS[R].id]);}
+function choiceKey(i){const r=rows[i];return JSON.stringify([VS[L].id,VS[R].id,VS[L].articles.indexOf(r.L),VS[R].articles.indexOf(r.R)]);}
+function duplicateLabels(arts){const labels=arts.map(a=>a.label.replace(/\s/g,""));return new Set(labels).size!==labels.length;}
+function linksForPair(a,b){if(duplicateLabels(a.articles)||duplicateLabels(b.articles))return {};return workspace.sets[SETI].links[JSON.stringify([a.id,b.id])]||{};}
+function currentLinks(){return linksForPair(VS[L],VS[R]);}
+function captureWorkspace(){
+ if(!VS.length)return;
+ const st=workspace.sets[SETI];st.versions=VS;st.choices=Object.fromEntries(merge);
+ st.view={leftId:VS[L].id,rightId:VS[R].id,tab,checkSide};workspace.activeSet=SETI;
+}
+function persistWorkspace(){
+ if(!ready)return; captureWorkspace();
+ try{const when=W.save(localStore,workspace);storageProblem="";$("saveStatus").textContent="자동저장 · "+new Date(when).toLocaleTimeString("ko-KR");}
+ catch(e){storageProblem=e.message;$("saveStatus").textContent="자동저장 불가 · 작업 파일 저장 필요";}
+ $("saveStatus").title=storageProblem||"현재 브라우저에만 저장됩니다. 중요한 작업은 파일로 백업하세요.";
+}
 function loadSet(i){
-  SETI=i; const st=DATA.sets[i];
-  MODE=st.mode||"version";
-  VS=st.versions.map(v=>({...v, articles:v.articles.map(a=>({...a}))}));
-  L=0; R=Math.min(1,VS.length-1); opened=new Set(); merge=new Map();
-  checkSide=null;
-  $("src").textContent=st.source||"";
+ if(VS.length)captureWorkspace();SETI=i;const st=workspace.sets[i];MODE=st.mode;VS=st.versions;
+ VS.forEach(v=>{v.articles.warn=v.warnings||[];v.articles.source=v.source||null;});
+ const view=st.view;L=Math.max(0,VS.findIndex(v=>v.id===view.leftId));
+ R=VS.findIndex(v=>v.id===view.rightId);if(R<0)R=Math.min(1,VS.length-1);
+ opened=new Set();merge=new Map(Object.entries(st.choices));tab=view.tab;checkSide=view.checkSide;hover=-1;
+ $("src").textContent=st.source||"";syncTabs();
 }
 /* 모드에 따라 같은 정렬 결과가 다른 의미를 갖는다.
    version: 버전 간 변경 추적 / override: 특약이 본문을 뒤집는 관계 */
 const LABELS={
-  version:{ SYM:{same:"=",moved:"⇅",edited:"~",inserted:"+",deleted:"−"},
-            NAME:{same:"동일",moved:"번호 이동",edited:"내용 변경",inserted:"신설",deleted:"삭제"},
-            fold:"same", foldText:n=>`동일한 조 ${n}개`,
-            voidL:"이 버전에 없음", voidR:"삭제됨" },
-  override:{ SYM:{same:"→",moved:"→",edited:"→",inserted:"+",deleted:"·",unmet:"⚠"},
-             NAME:{same:"특약이 대체",moved:"특약이 대체",edited:"특약이 대체",
-                   inserted:"본문에 없는 신규 특약",deleted:"특약 없음 (본문 그대로)",
-                   unmet:"본문이 특약에 위임했는데 특약이 없음"},
-             fold:"deleted", foldText:n=>`특약이 건드리지 않은 조 ${n}개`,
-             voidL:"본문에 없음", voidR:"특약 없음" },
+ version:{SYM:{same:"=",moved:"⇅",edited:"~",inserted:"+",deleted:"−",review:"?"},NAME:{same:"동일",moved:"번호 이동 · 참조 검토",edited:"내용 변경",inserted:"신설",deleted:"삭제",review:"정렬 확인 필요"},fold:"same",foldText:n=>"동일한 조 "+n+"개",voidL:"이 버전에 없음",voidR:"삭제됨"},
+ override:{SYM:{same:"↔",moved:"↔",edited:"↔",inserted:"?",deleted:"?",unmet:"!",review:"?"},NAME:{same:"대응 관계 검토",moved:"대응 관계 검토",edited:"대응 관계 검토",inserted:"본문 대응 미확인",deleted:"대응 특약 미확인",unmet:"위임 대응 미확인 후보",review:"유사도 후보 · 확인 필요"},fold:"never-auto-fold-unresolved",foldText:n=>"검토한 조 "+n+"개",voidL:"본문 대응 미확인",voidR:"특약 대응 미확인"}
 };
+function evidenceLabel(r){return ({"explicit-reference":"명시 인용","manual-link":"사용자 연결","manual-none":"대응 없음 사용자 확인","similarity-candidate":"유사도 후보","unresolved":"대응 미확인"})[r.evidence?.type]||NAME()[r.status]||"검토 필요";}
 let MODE="version";
 const SYM=()=>LABELS[MODE].SYM, NAME=()=>LABELS[MODE].NAME;
 
-/* 본문이 스스로 판단을 특약에 넘긴 자리 — 실물 약관에서 5곳 확인됐다(설계 §2.1).
-   그중 제29조①단서("…신탁특약에서 정하는 바에 따라 그 지급을 하지 않을 수 있다")는
-   유보금의 유일한 근거다. 특약이 이 자리에 침묵하면 근거가 사라지는데,
-   override 모드의 접기 규칙은 바로 그 경우를 "특약 없음 → 접기"로 화면에서 지운다.
-   그래서 위임 문형이 있는 본문 조는 짝이 없을 때 접지 않고 최상단에 고정한다.
-   문형: 신탁특약 … 정하는/정한  (중간에 20여 자가 끼는 형태까지 — 제28·29조의 귀속권리자) */
-const RE_DELEG=/신탁특약[^.]{0,25}?정[하한]/;
-const delegated=a=>!!a&&RE_DELEG.test(a.text||"");
-
 /* ═══ 4. 렌더 ═══ */
 function recompute(){
-  rows=align(VS[L].articles, VS[R].articles);
-  if(MODE==="override")
-    rows.forEach(r=>{
-      if(r.status!=="deleted"||!delegated(r.L))return;
-      r.status="unmet";
-      /* "특약에 없다"는 판정은 정렬이 맞았을 때만 참이다. 정렬이 짝을 놓쳤을 수도 있으므로
-         단정하지 않는다.
-         → 한때 "가장 가까운 특약"을 힌트로 붙였다가 뺐다. 세 건 모두 엉뚱한 조를 가리켰다
-           (본문 제15조 분양 → 특약 제4조 신탁재산의 추가 편입 0.18). 최유사로 짝을 찾는 것은
-           이 프로젝트가 이미 부정 결과로 확인한 방법이다(설계 §2.2, 3/35).
-           틀린 단서를 주느니 "확인하라"고만 말하는 편이 낫다. */
-    });
+ rows=MODE==="override"?alignOverride(VS[L].articles,VS[R].articles,currentLinks()):align(VS[L].articles,VS[R].articles);
+ if(MODE==="override")rows.forEach(r=>{if(!r.R&&delegated(r.L))r.status="unmet";});
 }
 
 function render(){
   recompute();
   renderSets(); renderSeg(); renderRail(); renderHead(); renderRows(); renderInspector();
-  hover=-1;
+  hover=-1;persistWorkspace();
 }
 function renderSets(){
   const el=$("sets"); el.innerHTML="";
-  DATA.sets.forEach((st,i)=>{
+  workspace.sets.forEach((st,i)=>{
     const b=document.createElement("button"); b.type="button"; b.textContent=st.name;
     b.setAttribute("aria-pressed", i===SETI?"true":"false");
     b.onclick=()=>{ loadSet(i); render(); };
@@ -266,9 +137,9 @@ function renderHead(){
   const st={}; rows.forEach(r=>st[r.status]=(st[r.status]||0)+1);
   const rep=(st.edited||0)+(st.moved||0)+(st.same||0);
   $("tally").innerHTML = MODE==="override"
-    ? `<span class="t-mod">대체 ${rep}</span><span class="t-add">신규 ${st.inserted||0}</span>`+
-      (st.unmet?`<span class="t-del">위임 미이행 ${st.unmet}</span>`:"")+
-      `<span style="opacity:.6">미변경 ${st.deleted||0}</span>`
+    ? `<span class="t-mod">대응 검토 ${rep}</span><span class="t-add">본문 미확인 ${st.inserted||0}</span>`+
+      (st.unmet?`<span class="t-del">위임 대응 후보 ${st.unmet}</span>`:"")+
+      `<span style="opacity:.8">특약 미확인 ${st.deleted||0}</span>`
     : `<span class="t-del">−${st.deleted||0}</span>`+
       `<span class="t-add">+${st.inserted||0}</span>`+
       `<span class="t-mod">~${(st.edited||0)+(st.moved||0)}</span>`;
@@ -276,24 +147,24 @@ function renderHead(){
   const ver=pairs.filter(r=>r.L.uid&&r.R.uid);
   const ok=ver.filter(r=>r.L.uid===r.R.uid).length;
   const a=$("acc");
-  if(ver.length){ a.textContent=`정렬 ${ok}/${ver.length}`+(ok<ver.length?` · 검수필요 ${ver.length-ok}`:"");
+  if(ver.length){ a.textContent=`샘플 라벨 일치 ${ok}/${ver.length}`+(ok<ver.length?` · 검수필요 ${ver.length-ok}`:"");
     a.className="acc"+(ok<ver.length?" bad":""); }
-  else { a.textContent=`정렬쌍 ${pairs.length}`; a.className="acc"; }
+  else { a.textContent=`검토할 대응쌍 ${pairs.length}`; a.className="acc"; }
 }
 function rowHTML(r,i){
   const long=d=>d&&d.text.length>190;
   const bad=(r.L&&r.R&&r.L.uid&&r.R.uid&&r.L.uid!==r.R.uid);
   const cell=(side,d,html)=> d
-    ? `<div class="cell ${side}" data-row="${i}"><div><span class="ano">${d.label}</span><span class="atl">${esc(d.title)}</span></div>`+
+    ? `<div class="cell ${side}" data-row="${i}"><div><span class="ano">${esc(d.label)}</span><span class="atl">${esc(d.title)}</span></div>`+
       `<div class="atx${long(d)?" clamp":""}">${html||esc(d.text)}</div></div>`
     : side==="r"&&r.status==="unmet"
-    ? `<div class="cell r void hint" data-row="${i}"><span class="voidm">특약에 대응 조문 없음</span>`+
-      `<span class="hintm">본문이 특약에 넘긴 자리입니다. <b>특약이 침묵하면 근거가 사라집니다.</b><br>`+
-      `정렬이 짝을 놓친 것은 아닌지도 함께 확인하세요</span></div>`
+    ? `<div class="cell r void hint" data-row="${i}"><span class="voidm">대응 특약을 확인하지 못함</span>`+
+      `<span class="hintm">본문에 특약을 언급한 자리입니다. <b>위임 범위와 대응 조항을 직접 확인하세요.</b><br>`+
+      `연결 실패만으로 특약 부재나 법적 효과를 확정할 수 없습니다</span></div>`
     : `<div class="cell ${side} void" data-row="${i}"><span class="voidm">${side==="r"?LABELS[MODE].voidR:LABELS[MODE].voidL}</span></div>`;
   const hi = MODE!=="override";   // 특약은 본문을 고친 게 아니라 새로 쓴 것이라 어절 diff가 의미 없다
   return cell("l",r.L,hi?r.lh:null)+
-    `<div class="gut s-${r.status}" data-row="${i}" title="${NAME()[r.status]}${bad?" · 정렬 검수 필요":""}">`+
+    `<div class="gut s-${r.status}" data-row="${i}" title="${esc(evidenceLabel(r))}${bad?" · 정렬 검수 필요":""}">`+
     `<span class="sym">${SYM()[r.status]}</span>${r.L&&r.R?`<span>${r.score.toFixed(2)}</span>`:""}</div>`+
     cell("r",r.R,hi?r.rh:null);
 }
@@ -303,8 +174,8 @@ function renderRows(){
   // 부족해서 최상단으로 끌어올린다. 인덱스는 data-row로 박히므로 순서를 바꿔도 트래킹은 유지된다.
   const pin=rows.reduce((v,r,i)=>(r.status==="unmet"&&v.push(i),v),[]);
   if(pin.length){
-    out.push(`<div class="fold pin"><button type="button" disabled>⚠ 본문이 특약에 위임한 자리인데 특약이 없습니다 · ${pin.length}건`+
-      `<span style="opacity:.7">${pin.map(i=>rows[i].L.label).join(" · ")}</span></button></div>`);
+    out.push(`<div class="fold pin"><button type="button" disabled>⚠ 위임 대응을 확인하지 못한 후보 · ${pin.length}건`+
+      `<span style="opacity:.7">${pin.map(i=>esc(rows[i].L.label)).join(" · ")}</span></button></div>`);
     pin.forEach(i=>out.push(rowHTML(rows[i],i)));
   }
   const flush=()=>{ if(!run.length)return;
@@ -356,8 +227,8 @@ function status(r){
     $("stSep").textContent="";$("stDet").textContent="";return;}
   $("stLive").textContent=`${r.L?r.L.label:"—"} ↔ ${r.R?r.R.label:"—"}`;
   $("stSep").textContent="│";
-  const b=[NAME()[r.status]];
-  if(r.L&&r.R){ b.push(`신뢰도 ${r.score.toFixed(2)}`);
+  const b=[MODE==="override"?evidenceLabel(r):NAME()[r.status]];
+  if(r.L&&r.R){ b.push(`문구 유사도 ${r.score.toFixed(2)} · 확률 아님`);
     if(r.L.uid&&r.R.uid&&r.L.uid!==r.R.uid)b.push("⚠ 정렬 검수 필요");
     if(MODE!=="override"){
       const ins=(r.rh.match(/<ins>/g)||[]).length, del=(r.lh.match(/<del>/g)||[]).length;
@@ -379,7 +250,7 @@ function renderRail(){
       `<button class="vstar${v.final?" on":""}" data-star="${i}" type="button" `+
       `title="${v.final?"최종본 지정 해제":"이 버전을 최종본으로 지정"}">${v.final?"★":"☆"}</button>`+
       `<span class="vside">${i===L?"좌":i===R?"우":""}</span></div>`+
-      `<div class="vmeta">${v.date} · ${v.actor} · ${v.articles.length}조</div>`+
+      `<div class="vmeta">${esc(v.date)} · ${esc(v.actor)} · ${v.articles.length}조</div>`+
       (v.final?`<div class="vfinal">최종본</div>`:``);
     c.addEventListener("dragstart",e=>{dragFrom=i;c.classList.add("dragging");e.dataTransfer.effectAllowed="move";});
     c.addEventListener("dragend",()=>{dragFrom=null;c.classList.remove("dragging");
@@ -423,88 +294,75 @@ function addVersion(articles,label,actor){
   VS.push({id:"u"+Date.now(),label:label||`추가 버전 ${VS.length+1}`,
     short:label?label.slice(0,4):`v${VS.length}`,
     date:`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`,
-    actor:actor||"직접 추가",articles});
-  L=VS.length-2; R=VS.length-1; opened=new Set(); render();
+    actor:actor||"직접 추가",articles,source:articles.source||null,warnings:[...(articles.warn||[])]});
+  L=Math.max(0,VS.length-2); R=VS.length-1; opened=new Set(); render();
 }
 $("btnPaste").onclick=()=>openModal("paste");
 const dz=$("dz");
 ["dragenter","dragover"].forEach(t=>dz.addEventListener(t,e=>{e.preventDefault();dz.classList.add("over");}));
 ["dragleave","drop"].forEach(t=>dz.addEventListener(t,e=>{e.preventDefault();dz.classList.remove("over");}));
-dz.addEventListener("drop",async e=>{
-  const f=e.dataTransfer.files[0]; if(!f)return;
-  const old=dz.textContent; dz.textContent="읽는 중…";
-  try{
-    const txt=await readContract(f);
-    const arts=parseArticles(txt);
-    if(!arts.length) throw Object.assign(new Error(
-      "조문을 찾지 못했습니다. 「제1조(총칙)」 형식의 조 제목이 있는 계약서인지 확인해주세요."),{title:"조문 인식 실패",guide:true});
-    addVersion(arts, f.name.replace(/\.[^.]+$/,""), "파일");
-    if(arts.warn&&arts.warn.length)openModal("warn",{name:f.name,n:arts.length,warn:arts.warn});
-  }catch(err){
-    openModal("err",{title:err.title||"파일을 읽지 못했습니다", msg:err.message, name:f.name});
-  }finally{ dz.innerHTML=DZ_HTML; }
-});
+async function importContractFile(f){
+ if(!f)return;const destinationWorkspace=workspace,destinationSet=workspace.sets[SETI];dz.textContent="읽는 중…";
+ try{
+  if(f.size>W.MAX_BYTES)throw new Error("25MB 이하의 문서만 열 수 있습니다.");
+  const txt=await readContract(f);
+  if(workspace!==destinationWorkspace||workspace.sets[SETI]!==destinationSet)throw new Error("읽는 동안 작업 또는 문서 세트가 변경되어 파일을 추가하지 않았습니다. 올바른 세트에서 다시 열어주세요.");
+  const arts=parseArticles(txt);
+  if(!arts.length)throw new Error("조문을 찾지 못했습니다. 원본의 조 제목과 문서 형식을 확인하세요.");
+  arts.source={...(arts.source||{}),fileName:f.name,extraction:"텍스트 추출본: 원본 서식/표 구조/수정 이력은 보존하지 않습니다."};
+  addVersion(arts,f.name.replace(/\.[^.]+$/,""),"파일");
+  if(arts.warn?.length)openModal("warn",{name:f.name,n:arts.length,warn:arts.warn});
+ }catch(err){openModal("err",{title:err.title||"파일을 읽지 못했습니다",msg:err.message,name:f.name});}
+ finally{dz.innerHTML=DZ_HTML;$("contractFile").value="";}
+}
+$("btnFile").onclick=()=>$("contractFile").click();
+$("contractFile").onchange=()=>importContractFile($("contractFile").files[0]);
+dz.addEventListener("drop",e=>importContractFile(e.dataTransfer.files[0]));
+$("btnSaveWork").onclick=async()=>{
+ try{captureWorkspace();const raw=W.stringify(workspace);const r=await saveFile("diffcheck-"+new Date().toLocaleDateString("sv-SE")+".diffcheck.json",new Blob([raw],{type:"application/json;charset=utf-8"}));
+ if(r==="failed")throw new Error("다운로드를 시작하지 못했습니다.");}
+ catch(e){openModal("err",{title:"작업 저장 실패",msg:e.message,name:"작업 파일"});}
+};
+$("btnLoadWork").onclick=()=>$("workspaceFile").click();
+$("workspaceFile").onchange=async()=>{
+ const f=$("workspaceFile").files[0];if(!f)return;
+ try{if(f.size>W.MAX_BYTES)throw new Error("25MB를 초과합니다.");pendingRestore=W.parse(await f.text());openModal("restore",{name:f.name});}
+ catch(e){pendingRestore=null;openModal("err",{title:"복원 실패 · 기존 작업 유지",msg:e.message,name:f.name});}
+ finally{$("workspaceFile").value="";}
+};
 const DZ_HTML=dz.innerHTML;
-
-/* ═══ 8-0. 단일 문서 점검 — 비교 상대가 없어도 동작한다 (설계 §8.4) ═══
-   전부 정규식이고 도메인 룰을 요구하지 않는다. 실물 신고 약관 한 건에서 아래가 전부 나왔다. */
-
-/* (1) 잔존 공란. 체결 직전 문서에 남아 있으면 사고다. */
-const BLANKS=[["빈칸 [ ]",/\[\s+\]/g],["밑줄 공란",/_{3,}/g],["빈 괄호",/\(\s{2,}\)/g],
-              ["날짜 미기재",/년\s+월\s+일/g],["○○ 표기",/[○◯]{2,}/g],["미정 표기",/(?:TBD|미정|추후\s*협의)/g]];
-function scanBlanks(arts){
-  const out=[];
-  for(const a of arts)for(const [name,re] of BLANKS){
-    re.lastIndex=0; let m;
-    while((m=re.exec(a.text||""))!==null)
-      out.push({label:a.label,kind:name,ctx:a.text.slice(Math.max(0,m.index-22),m.index+m[0].length+12)});
-  }
-  return out;
-}
-/* (2) 상호참조 무결성. 조가 신설·삭제되면 번호는 밀리는데 본문 속 인용 숫자는 안 따라간다.
-   두 가지를 반드시 걸러야 한다 — 안 그러면 오탐이 실제로 났다:
-     · 법령 인용 (「건설산업기본법」 제54조) — 우리 문서의 조가 아니다
-     · 다른 계약서 인용 (신탁계약 제33조) — 특약이 본문을 부르는 정상적인 참조 */
-const RE_LAW=/(?:법|법률|시행령|시행규칙|규칙|조례|약관|규정|기준)\s*$/;
-const RE_XDOC=/(?:신탁계약|본\s*계약|이\s*계약|원\s*계약|원\s*도급계약|동\s*계약)\s*$/;
-function scanRefs(arts){
-  const have=new Set(arts.map(a=>(a.label||"").replace(/\s/g,"")));
-  const out=[]; let total=0;
-  for(const a of arts){
-    const re=/제\s*(\d+)\s*조(?:의\s*(\d+))?/g; let m;
-    while((m=re.exec(a.text||""))!==null){
-      const before=(a.text||"").slice(Math.max(0,m.index-14),m.index);
-      if(RE_LAW.test(before)||RE_XDOC.test(before))continue;
-      total++;
-      const lab=`제${m[1]}조`+(m[2]?`의${m[2]}`:"");
-      if(!have.has(lab))out.push({label:a.label,to:lab});
-    }
-  }
-  return {total,broken:out};
-}
-/* (3) 용어 외연. 한 계약서 안에서 '수익자'의 범위가 세 번 달라지는 것이 실물에서 확인됐다.
-   법률문서에서 이건 오류가 아니라 의도된 국소 재정의라서 — 판정하지 않고 목록만 낸다. */
-const RE_SCOPE=/(?:[^\s(（]{2,12})\s*[((][^)）]{0,40}?(?:포함한다|포함하지\s*아니한다|포함되지\s*아니하며|포함되지\s*않으며|제외한다)/g;
-function scanScope(arts){
-  const out=[];
-  for(const a of arts){ RE_SCOPE.lastIndex=0; let m;
-    while((m=RE_SCOPE.exec(a.text||""))!==null)out.push({label:a.label,ctx:m[0]});
-  }
-  return out;
-}
 
 /* ═══ 8. 인스펙터: 조항 이력 / 문서 점검 / 검토본 만들기 ═══ */
 $("tabHist").onclick=()=>{tab="hist";syncTabs();renderInspector();};
 $("tabCheck").onclick=()=>{tab="check";syncTabs();renderInspector();};
 $("tabMerge").onclick=()=>{tab="merge";syncTabs();renderInspector();};
-function syncTabs(){$("tabHist").setAttribute("aria-selected",tab==="hist");
+function syncTabs(){if(ready)persistWorkspace();$("tabMerge").textContent=MODE==="override"?"특약 연결":"검토본 만들기";$("tabHist").setAttribute("aria-selected",tab==="hist");
   $("tabCheck").setAttribute("aria-selected",tab==="check");
   $("tabMerge").setAttribute("aria-selected",tab==="merge");}
+let linkBodyIndex=0;
+function renderOverrideEditor(b){
+ const left=VS[L].articles,right=VS[R].articles;
+ if(duplicateLabels(left)||duplicateLabels(right)){b.innerHTML='<div class="ih">중복 조 번호 확인 필요</div><div class="note">동일한 조 번호가 둘 이상인 문서는 수동 연결 대상을 구분할 수 없습니다. 원문 번호를 확인한 후 다시 열어주세요. 기존 수동 연결은 적용하지 않습니다.</div>';return;}
+ linkBodyIndex=Math.min(linkBodyIndex,left.length-1);
+ const current=left[linkBodyIndex], saved=currentLinks()[current.label];
+ const auto=rows.filter(r=>r.L===current&&r.R).map(r=>r.R.label);const selected=saved||auto;
+ b.innerHTML='<div class="ih">특약 연결 검토 · 1:N</div><div class="note">본문·특약을 자동 병합하지 않습니다. 명시 인용도 법적 대체 효과를 뜻하지 않으며, 유사도 후보는 직접 확인해야 합니다.</div>'+
+ '<div class="link-editor"><label for="linkBody">본문 조문</label><select id="linkBody">'+left.map((a,i)=>'<option value="'+i+'" '+(i===linkBodyIndex?'selected':'')+'>'+esc(a.label+' '+a.title)+'</option>').join('')+'</select>'+
+ '<label for="linkSpecial">대응 특약 (Ctrl/Shift로 복수 선택)</label><select id="linkSpecial" multiple>'+right.map((a,i)=>'<option value="'+i+'" '+(selected.includes(a.label)?'selected':'')+'>'+esc(a.label+' '+a.title)+'</option>').join('')+'</select>'+
+ '<button class="btn" id="linkSave">선택 연결 저장</button> <button class="btn" id="linkNone">대응 없음 확인</button><p><button class="btn" id="linkReset">자동 후보로 되돌리기</button></p></div>'+
+ '<div class="note">'+(saved===undefined?'자동 후보: 미확인':saved.length?'사용자 확인 연결':'사용자가 대응 없음을 확인함')+' · 연결 기록은 작업 파일에 보존됩니다. 같은 특약을 여러 본문 조에 연결할 수 있습니다.</div>';
+ $("linkBody").onchange=()=>{linkBodyIndex=+$("linkBody").value;renderInspector();};
+ const setLinks=values=>{const set=workspace.sets[SETI];const key=pairKey();if(!set.links[key])set.links[key]={};set.links[key][current.label]=values;render();};
+ $("linkSave").onclick=()=>{const values=[...$("linkSpecial").selectedOptions].map(o=>right[+o.value].label);if(!values.length){openModal("err",{title:"특약을 선택하세요",msg:"대응이 없음을 확인한 경우에는 별도 버튼을 사용하세요.",name:current.label});return;}setLinks(values);};
+ $("linkNone").onclick=()=>setLinks([]);
+ $("linkReset").onclick=()=>{const links=workspace.sets[SETI].links[pairKey()];if(links)delete links[current.label];render();};
+}
 function renderInspector(){
   const b=$("ibody");
   if(tab==="hist"){
     const r=hover>=0?rows[hover]:null;
     if(!r){b.innerHTML=`<div class="ih">조항 이력</div><div class="iempty">조문 위에 마우스를 올리면 그 조항이 모든 버전에서 어떻게 움직였는지 보여줍니다.</div>`;return;}
+    if(MODE==="override"){b.innerHTML=`<div class="ih">특약 대응 근거</div><div class="lt">${esc(evidenceLabel(r))}</div><p>${esc(r.evidence?.note||"연결은 법적 효과를 확정하지 않습니다.")}</p><div class="note">특약 연결 탭에서 1:N 대응을 직접 보정할 수 있습니다.</div>`;return;}
     const probe=r.R||r.L;
     const steps=VS.map(v=>{
       let best=null,bs=0;
@@ -519,7 +377,7 @@ function renderInspector(){
       else if(!prev)cls="born";
       else if(prev.label!==x.a.label||prev.text!==x.a.text)cls="chg";
       const row=`<div class="ls ${cls}"><span class="v">${esc(x.v.short)}</span>`+
-        `<span class="lb">${x.a?x.a.label:"없음"}</span>`+
+        `<span class="lb">${x.a?esc(x.a.label):"없음"}</span>`+
         `<span class="bar"><i style="width:${x.a?Math.round(x.a.text.length/mx*100):0}%"></i></span></div>`;
       if(x.a)prev=x.a; return row;
     }).join("");
@@ -532,7 +390,7 @@ function renderInspector(){
     // 버전 비교에서는 최신 제출본(우), 본문↔특약에서는 신고 약관 본문(좌)이 보통 관심 대상이다.
     if(checkSide===null)checkSide=MODE==="override"?"L":"R";
     const v=checkSide==="L"?VS[L]:VS[R], arts=v.articles;
-    const bl=scanBlanks(arts), rf=scanRefs(arts), sc=scanScope(arts);
+    const bl=scanBlanks(arts), rf=scanRefs(arts,{externalContractRefs:MODE==="override"&&checkSide==="R"}), sc=scanScope(arts);
     const sec=(t,n,body,tone)=>`<div class="ck ${tone||""}"><div class="ckh">${t}`+
       `<span class="ckn">${n}</span></div>${body}</div>`;
     b.innerHTML=`<div class="ih">문서 점검</div>`+
@@ -542,23 +400,25 @@ function renderInspector(){
       `<div class="lt">${esc(v.label)} · ${arts.length}개 조</div>`+
       sec("잔존 공란",bl.length, bl.length
         ? bl.map(x=>`<div class="cki"><b>${esc(x.label)}</b> ${esc(x.kind)}<span>…${esc(x.ctx)}…</span></div>`).join("")
-        : `<div class="cki ok">남아 있는 공란이 없습니다</div>`, bl.length?"bad":"")+
+        : `<div class="cki ok">현재 탐지 규칙에서 공란을 찾지 못했습니다</div>`, bl.length?"bad":"")+
       sec("깨진 상호참조",rf.broken.length, rf.broken.length
         ? rf.broken.map(x=>`<div class="cki"><b>${esc(x.label)}</b> → ${esc(x.to)} <span>그 조가 이 문서에 없습니다</span></div>`).join("")
-        : `<div class="cki ok">내부 참조 ${rf.total}건 모두 실재하는 조를 가리킵니다</div>`, rf.broken.length?"bad":"")+
+        : `<div class="cki ok">탐지한 내부 참조 ${rf.total}건에서 없는 조 번호를 찾지 못했습니다</div>`, rf.broken.length?"bad":"")+
       sec("용어 범위의 국소 재정의",sc.length, sc.length
         ? sc.map(x=>`<div class="cki"><b>${esc(x.label)}</b><span>${esc(x.ctx)}</span></div>`).join("")
-        : `<div class="cki ok">범위를 다시 정의하는 표현이 없습니다</div>`)+
-      `<div class="note">공란과 참조는 <b>사고</b>이므로 고쳐야 합니다. 용어 재정의는 법률문서에서 흔히 <b>의도된 것</b>이라 `+
-      `판정하지 않고 목록만 냅니다 — 같은 낱말의 범위가 조마다 다른지 직접 보세요.</div>`;
+        : `<div class="cki ok">현재 탐지 규칙에서 재정의 표현을 찾지 못했습니다</div>`)+
+      `<div class="note">탐지 결과는 <b>확인 후보</b>입니다. 파싱 누락·오탐이 있을 수 있습니다. 용어 재정의는 <b>의도된 것</b>일 수 있어 `+
+      `판정하지 않고 목록만 냅니다 — 같은 낱말의 범위가 조마다 다른지 직접 보세요.</div>`+
+      (v.warnings?.length?`<div class="note">원문 인식 경고 ${v.warnings.length}건<ul>${v.warnings.map(w=>`<li>${esc(w)}</li>`).join("")}</ul></div>`:"");
     b.querySelectorAll("[data-side]").forEach(btn=>btn.onclick=()=>{
-      checkSide=btn.dataset.side; renderInspector(); });
+      checkSide=btn.dataset.side;persistWorkspace();renderInspector(); });
     return;
   }
+  if(MODE==="override"){renderOverrideEditor(b);return;}
   // 검토본 만들기
   const chg=rows.map((r,i)=>({r,i})).filter(x=>x.r.status!=="same");
   const list=chg.map(({r,i})=>{
-    const p=merge.get(i)||(r.R?"R":"L");
+    const p=merge.get(choiceKey(i))||(r.R?"R":"X");
     const t=(r.R||r.L);
     return `<div class="mrow"><div class="mt">${esc(t.label)} ${esc(t.title)} · ${NAME()[r.status]}</div>`+
       `<div class="mpick">`+
@@ -574,37 +434,37 @@ function renderInspector(){
     `<button class="btn" id="btnDocx" style="flex:1">계약서 추출</button></div>`+
     `<div class="note">동일한 조는 자동으로 그대로 계승됩니다. 생성하면 타임라인 마지막 버전이 되고, 확정되면 버전 카드의 ☆를 눌러 최종본으로 지정할 수 있습니다.</div>`;
   b.querySelectorAll("[data-m]").forEach(btn=>btn.onclick=()=>{
-    merge.set(+btn.dataset.m,btn.dataset.p); renderInspector();
+    merge.set(choiceKey(+btn.dataset.m),btn.dataset.p); persistWorkspace();renderInspector();
   });
-  $("btnMake").onclick=makeFinal;
-  $("btnDocx").onclick=()=>exportContract(buildFinal());
+  $("btnMake").onclick=()=>makeFinal(false);
+  const exportReview=(accept=false)=>{const arts=buildFinal(accept,()=>exportReview(true));if(arts)exportContract(arts);};
+  $("btnDocx").onclick=()=>exportReview(false);
 }
-function buildFinal(){
-  const out=[];
-  rows.forEach((r,i)=>{
-    if(r.status==="same"){out.push(r.R||r.L);return;}
-    const p=merge.get(i)||(r.R?"R":"L");
-    if(p==="X")return;
-    const pick=p==="L"?r.L:r.R;
-    if(pick)out.push(pick);
-  });
-  return out.map((a,k)=>({label:`제${k+1}조`,title:a.title,text:a.text}));
+function buildFinal(acceptWarnings=false,onContinue){
+ if(MODE==="override"){openModal("err",{title:"자동 병합하지 않습니다",msg:"본문과 특약은 서로 다른 문서입니다. 대조표로 관계를 확인한 뒤 별도로 검토하세요.",name:"특약 대조"});return null;}
+ const decisions=new Map(rows.map((r,i)=>[i,merge.get(choiceKey(i))||(r.R?"R":"X")]));
+ const result=buildReview(rows,decisions);
+ const hard=result.issues.filter(x=>["duplicate-label","dangling-reference","invalid-choice","missing-choice"].includes(x.code));
+ const message=x=>x.message||({"duplicate-label":"중복 조 번호: "+x.label,"dangling-reference":"존재하지 않는 참조: "+x.label+" → "+x.to,"alignment-review-required":"조항 연결 확인 필요: "+x.label,"source-warning":"원문 인식 경고"}[x.code])||x.code;
+ if(hard.length){openModal("err",{title:"검토본 생성 전 확인 필요",msg:"원래 조 번호를 유지했습니다. 아래 문제를 먼저 해결하세요.\n"+hard.map(message).join("\n"),name:"검토본"});return null;}
+ if(result.issues.length&&!acceptWarnings){openModal("reviewWarnings",{messages:[...new Set(result.issues.map(message))],onContinue});return null;}
+ return result.articles;
 }
-function makeFinal(){
-  const arts=buildFinal();
+function makeFinal(acceptWarnings=false){
+  const arts=buildFinal(acceptWarnings,()=>makeFinal(true));if(!arts)return;
   const d=new Date();
   const n=VS.filter(v=>/^검토본/.test(v.label)).length+1;
   VS.push({id:"rev"+Date.now(),label:`검토본 ${n}차`,short:`검토${n}`,
     date:`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`,
-    actor:"검토",articles:arts});
-  L=VS.length-2; R=VS.length-1; opened=new Set(); merge=new Map(); render();
+    actor:"검토",articles:arts,source:{...(arts.source||{}),preamble:VS[R].source?.preamble||""},warnings:[...(arts.warn||[])]});
+  L=Math.max(0,VS.length-2); R=VS.length-1; opened=new Set(); render();
 }
 /* 어떤 버전이든 언제든 최종본으로 지정/해제 — 한 번에 하나만 */
 function setFinal(i){
   const on=!VS[i].final;
   VS.forEach(v=>v.final=false);
   VS[i].final=on;
-  renderRail(); renderHead();
+  renderRail(); renderHead();persistWorkspace();
 }
 
 /* ═══ 9. 문서 추출 — JSZip으로 실제 .docx(OOXML) 생성 ═══ */
@@ -668,19 +528,19 @@ async function docxBlob(bodyXml,landscape){
 }
 /* 산출물 2 규격: 가로 A4 · No./조항/【전】/【후】/사유 · 지정 색상 */
 function cmpRows(a,b){
-  const rs=align(a.articles,b.articles);
+  const rs=MODE==="override"?alignOverride(a.articles,b.articles,linksForPair(a,b)):align(a.articles,b.articles);
   let n=0;
-  return rs.filter(r=>r.status!=="same").map(r=>{
+  return rs.filter(r=>MODE==="override"||r.status!=="same").map(r=>{
     n++;
     const t=(r.R||r.L);
-    const reason={inserted:"신설 조항 — 도입 취지와 법리 근거 확인 필요",
+    const reason=MODE==="override"?(evidenceLabel(r)+" · "+(r.evidence?.note||"법적 대체 효과는 별도 검토")):{inserted:"신설 조항 — 도입 취지와 법리 근거 확인 필요",
       deleted:"삭제된 조항 — 삭제 사유와 대체 장치 확인 필요",
       edited:"본문 변경 — 변경된 어절의 의미 변화 검토",
       moved:"조 번호 이동 — 내용 동일, 인용 조문 정합성 확인"}[r.status];
-    return {no:`${{inserted:"A",deleted:"B",edited:"C",moved:"D"}[r.status]}-${n}`,
+    return {no:`${MODE==="override"?"E":({inserted:"A",deleted:"B",edited:"C",moved:"D",review:"R"}[r.status]||"R")}-${n}`,
       clause:`${t.label} ${t.title}`,
       before:r.L?`${r.L.label} ${r.L.title}\n${r.L.text}`:"(해당 조항 없음)",
-      after:r.R?`${r.R.label} ${r.R.title}\n${r.R.text}`:"(삭제됨)",
+      after:r.R?`${r.R.label} ${r.R.title}\n${r.R.text}`:(MODE==="override"?"(대응 특약 미확인)":"(삭제됨)"),
       reason, status:r.status};
   });
 }
@@ -698,16 +558,19 @@ async function exportCompare(li,ri){
   const xml=para(`${a.label} → ${b.label} 변경 대비표`,{b:true,sz:28})+
     para(`${a.date} → ${b.date} · 변경 ${data.length}건 · diffcheck 자동 생성`,{sz:16,color:"666666"})+
     para("")+
-    `<w:tbl><w:tblPr><w:tblW w:w="15100" w:type="dxa"/>${BORDERS}</w:tblPr>${head}${body}</w:tbl>`;
+    `<w:tbl><w:tblPr><w:tblW w:w="15100" w:type="dxa"/>${BORDERS}<w:tblLayout w:type="fixed"/></w:tblPr>`+
+    `<w:tblGrid>${[900,2400,4300,4300,3200].map(w=>`<w:gridCol w:w="${w}"/>`).join("")}</w:tblGrid>${head}${body}</w:tbl>`;
   let blob; try{ blob=await docxBlob(xml,true); }
-  catch(e){ openModal("err",{title:e.title||"추출 실패",msg:e.message,name:"대비표.docx"}); return; }
+  catch(e){ openModal("err",{title:e.title||"추출 실패",msg:e.message,name:"대비표.docx"}); return "failed"; }
   const r=await saveFile(`대비표_${a.short}_${b.short}.docx`,blob);
   if(r==="failed")openModal("err",{title:"추출 실패",msg:"파일을 저장하지 못했습니다.",name:"대비표.docx"});
+  return r;
 }
 async function exportContract(arts){
   // "최종본"이라 부르지 않는다 — 무엇이 최종이 될지는 검토가 끝나야 안다(설계 §7.7).
-  const xml=para("계약서 검토본",{b:true,sz:32,align:"center"})+
-    para(`diffcheck 검토 결과 · ${arts.length}개 조`,{sz:16,color:"666666",align:"center"})+para("")+
+  const xml=para("계약서 검토본 · 원래 조 번호 유지",{b:true,sz:32,align:"center"})+
+    para(`diffcheck 검토 결과 · ${arts.length}개 조 · 원본 서식을 재현한 문서가 아닙니다`,{sz:16,color:"666666",align:"center"})+para("")+
+    (VS[R].source?.preamble?para(VS[R].source.preamble)+para(""):"")+
     arts.map(a=>para(`${a.label}(${a.title})`,{b:true,sz:20})+para(a.text,{sz:18})+para("")).join("");
   let blob; try{ blob=await docxBlob(xml,false); }
   catch(e){ openModal("err",{title:e.title||"추출 실패",msg:e.message,name:"계약서.docx"}); return; }
@@ -720,6 +583,15 @@ const mask=$("mask"),modal=$("modal");
 mask.addEventListener("click",e=>{if(e.target===mask)closeModal();});
 function closeModal(){mask.classList.remove("on");modal.innerHTML="";}
 function openModal(kind,arg){
+  if(kind==="reviewWarnings"){
+   modal.innerHTML=`<h2>원문·정렬 확인 후 진행</h2><div class="mb"><p>번호를 다시 매기지 않습니다. 선택한 조항의 원문과 대응 관계를 검토했는지 확인하세요.</p><ul>${arg.messages.map(m=>`<li>${esc(m)}</li>`).join("")}</ul></div><div class="mf"><button class="btn" id="reviewCancel">돌아가기</button><button class="btn pri" id="reviewProceed">확인했으며 선택대로 생성</button></div>`;
+   $("reviewCancel").onclick=closeModal;$("reviewProceed").onclick=()=>{closeModal();if(arg.onContinue)arg.onContinue();};
+  }
+  if(kind==="restore"){
+    modal.innerHTML=`<h2>작업 파일 복원</h2><div class="mb">${esc(arg.name)}<p>현재 작업을 파일의 회차·검토 선택·특약 연결로 교체합니다. 필요한 현재 작업은 먼저 파일로 백업하세요.</p></div><div class="mf"><button class="btn" id="restoreCancel">취소</button><button class="btn pri" id="restoreApply">복원</button></div>`;
+    $("restoreCancel").onclick=()=>{pendingRestore=null;closeModal();};
+    $("restoreApply").onclick=()=>{if(!pendingRestore)return;workspace=pendingRestore;pendingRestore=null;VS=[];loadSet(workspace.activeSet);closeModal();render();syncTabs();};
+  }
   if(kind==="paste"){
     modal.innerHTML=`<h2>붙여넣기로 버전 추가</h2><div class="mb">`+
       `<div class="fld"><label>버전 이름</label><input type="text" id="pName" placeholder="예: 시공사 3차 제출"></div>`+
@@ -737,7 +609,7 @@ function openModal(kind,arg){
     modal.innerHTML=`<h2>${esc(arg.title)}</h2><div class="mb">`+
       `<div style="font-family:var(--mono);font-size:11px;color:var(--ink-3);margin-bottom:9px">${esc(arg.name)}</div>`+
       `<div style="font-size:12.5px;line-height:1.75">${esc(arg.msg)}</div>`+
-      `<div class="note" style="margin-top:12px">지원 형식: <b>.hwpx</b> · <b>.docx</b> · .txt · .md<br>`+
+      `<div class="note" style="margin-top:12px">문서 입력: <b>.hwpx</b> · <b>.docx</b> · .txt · .md<br>작업 복원: .diffcheck.json 작업 파일<br>`+
       `구버전 .hwp / .doc와 .pdf는 본문 구조를 신뢰할 수 있게 읽어낼 수 없어 받지 않습니다.</div></div>`+
       `<div class="mf"><button class="btn pri" id="eC">확인</button></div>`;
     $("eC").onclick=closeModal;
@@ -749,7 +621,7 @@ function openModal(kind,arg){
       `<ul style="font-size:12.5px;line-height:1.9;padding-left:18px;margin:0">`+
       arg.warn.map(w=>`<li>${esc(w)}</li>`).join("")+`</ul>`+
       `<div class="note" style="margin-top:12px">인용문이 조 제목으로 잘못 잡히는 것을 막기 위해 걸러낸 것입니다. `+
-      `실제 조가 빠졌다면 해당 부분을 붙여넣기로 따로 추가해주세요.</div></div>`+
+      `원문은 작업 파일에 보존했습니다. 조문 앞 서문·인용문·누락 가능성을 원본과 확인하세요.</div></div>`+
       `<div class="mf"><button class="btn pri" id="wC">확인</button></div>`;
     $("wC").onclick=closeModal;
   }
@@ -762,17 +634,18 @@ function openModal(kind,arg){
       `<thead><tr><th>No.</th><th>조항</th>`+
       `<th>【전】 ${esc(a.short)}</th><th>【후】 ${esc(b.short)}</th><th>수정 사유</th></tr></thead><tbody>`+
       data.map(d=>`<tr><td class="no">${d.no}</td><td>${esc(d.clause)}</td>`+
-        `<td class="o">${esc(d.before).replace(/\n/g,"<br>").slice(0,420)}</td>`+
-        `<td class="n">${esc(d.after).replace(/\n/g,"<br>").slice(0,420)}</td>`+
+        `<td class="o">${esc(d.before).replace(/\n/g,"<br>")}</td>`+
+        `<td class="n">${esc(d.after).replace(/\n/g,"<br>")}</td>`+
         `<td class="w">${esc(d.reason)}</td></tr>`).join("")+
       `</tbody></table></div>`+
       `<div class="mf"><button class="btn" id="cC">닫기</button>`+
       `<button class="btn pri" id="cO">.docx 추출 (가로 A4)</button></div>`;
     $("cC").onclick=closeModal;
-    $("cO").onclick=async()=>{ await exportCompare(li,ri); closeModal(); };
+    $("cO").onclick=async()=>{const outcome=await exportCompare(li,ri);if(outcome==="saved")closeModal();};
   }
   mask.classList.add("on");
 }
 $("btnCmp").onclick=()=>{ const p=selectedPair(); if(p)openModal("cmp",p); };
 
-loadSet(0); render(); syncTabs();
+loadSet(workspace.activeSet);ready=true;render();syncTabs();
+if(storageProblem)$("saveStatus").title=storageProblem;

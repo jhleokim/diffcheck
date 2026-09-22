@@ -1,0 +1,296 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const core = require('../src/core.js');
+const datasets = JSON.parse(fs.readFileSync(path.join(__dirname, '../sets.json'), 'utf8')).sets;
+const art = (label, title = '', text = '') => ({ label, title, text });
+const recover = s => s.replace(/<\/?(?:del|ins)>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+  .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+function lossless(raw, arts) {
+  assert.equal(arts.source.raw, raw);
+  assert.equal(arts.source.preamble + arts.map(a => a.source.raw).join(''), raw);
+  for (const a of arts) {
+    assert.equal(raw.slice(a.source.start, a.source.end), a.source.raw);
+    assert.equal(raw.slice(a.source.textStart, a.source.textEnd), a.text);
+    assert.equal(raw.slice(a.source.headingStart, a.source.headingEnd), a.source.heading);
+  }
+}
+
+test('CommonJS and standalone browser UMD expose the preserved public API', () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/core.js'), 'utf8'), ctx);
+  for (const name of ['ngrams', 'cos', 'contain', 'refs', 'artNo', 'sim', 'align', 'esc', 'wdiff',
+    'parseArticles', 'scanBlanks', 'scanRefs', 'scanScope', 'buildReview', 'alignOverride', 'delegated']) {
+    assert.equal(typeof core[name], 'function', name);
+    assert.equal(typeof ctx.DiffcheckCore[name], 'function', name);
+  }
+  assert.ok(core.RE_DELEG instanceof RegExp);
+});
+
+test('one and two titled clauses do not disappear into a bare-heading fallback', () => {
+  for (const raw of ['제1조(목적) 짧은 본문', '제1조(목적) 하나\n제2조(효력) 둘']) {
+    const parsed = core.parseArticles(raw);
+    assert.equal(parsed.length, raw.includes('제2조') ? 2 : 1);
+    assert.equal(parsed[0].title, '목적');
+    lossless(raw, parsed);
+  }
+});
+
+test('long clauses, exact whitespace, CRLF, indentation and preamble offsets survive', () => {
+  const raw = '\uFEFF계약서 제목\r\n  서문  \r\n  제 1 조 (목적)\r\n\t  ' + '가나다\t '.repeat(2500) + '\r\n 제2조의 3(추가)\r\n끝  ';
+  const parsed = core.parseArticles(raw);
+  assert.equal(parsed.length, 2);
+  assert.ok(parsed[0].text.length > 1400);
+  assert.equal(parsed[0].label, '제 1 조');
+  assert.equal(parsed[1].label, '제2조의 3');
+  assert.ok(parsed.source.preamble.includes('서문'));
+  assert.ok(parsed.warn.length);
+  assert.equal(parsed.source.complete, false);
+  lossless(raw, parsed);
+});
+
+test('numbered subclauses and short untitled clauses are not thrown away', () => {
+  const raw = '제1조 목적\n① 첫 항\n1. 첫 호\n2. 둘째 호\n제1조의2(추가)\n② 둘째 항\n제2조 효력\n본문';
+  const arts = core.parseArticles(raw);
+  assert.deepEqual(arts.map(a => a.label), ['제1조', '제1조의2', '제2조']);
+  assert.ok(arts[0].text.includes('1. 첫 호\n2. 둘째 호'));
+  assert.ok(arts.warn.some(w => w.includes('괄호 제목 없는')));
+  lossless(raw, arts);
+});
+
+test('quoted and cited headings are excluded as boundaries but retained verbatim', () => {
+  const raw = '제1조(목적)\n신탁계약 제15조(분양)에도 불구하고 적용한다.\n「민법」 제9조(인용)는 별도다.\n“제8조(인용)\n인용한 문장”\n제22조에 따른다.\n제2조(효력) 끝';
+  const arts = core.parseArticles(raw);
+  assert.deepEqual(arts.map(a => a.label), ['제1조', '제2조']);
+  assert.ok(arts[0].text.includes('제15조(분양)'));
+  assert.ok(arts.warn.some(w => w.includes('인용')));
+  lossless(raw, arts);
+});
+
+test('duplicate and backwards headings are preserved and flagged, including subnumbers', () => {
+  const raw = '제2조(첫째) A\n제2조(둘째) B\n제1조의2(가지) C\n제1조의1(역행) D';
+  const arts = core.parseArticles(raw);
+  assert.equal(arts.length, 4);
+  assert.ok(arts.warn.some(w => w.includes('중복')));
+  assert.equal(core.scanRefs(arts).duplicates[0].count, 2);
+  assert.equal(core.scanRefs(arts).reviewRequired, true);
+  lossless(raw, arts);
+});
+
+test('unparsed input is preserved and a no-issues scan never hides source uncertainty', () => {
+  const raw = '표지\r\n서명: ______\n조문 없는 짧은 문서';
+  const arts = core.parseArticles(raw);
+  assert.equal(arts.length, 0);
+  assert.equal(arts.source.preamble, raw);
+  assert.ok(arts.warn.length);
+  assert.equal(core.scanRefs(arts).complete, false);
+  assert.equal(core.scanRefs(arts).reviewRequired, true);
+  assert.ok(core.scanBlanks(arts).warn.length);
+  assert.ok(core.scanScope(arts).warn.length);
+});
+
+test('self references default to internal; named laws/contracts are external including quotes and lists', () => {
+  const arts = [art('제1조', '', '본 계약 제2조, 이 계약 제3조. 제1조의2. 「민법」 제99조 및 제100조. 신탁계약 제88조 및 제89조. 「건설산업기본법」 제54조.'), art('제2조')];
+  const rf = core.scanRefs(arts);
+  assert.equal(rf.total, 3);
+  assert.deepEqual(rf.broken.map(x => x.to), ['제3조', '제1조의2']);
+  assert.equal(rf.excluded.length, 5);
+  const special = core.scanRefs(arts, { externalContractRefs: true });
+  assert.equal(special.total, 1);
+  assert.deepEqual(special.broken.map(x => x.to), ['제1조의2']);
+});
+
+test('refs preserve article-of subnumbers without aliasing them to their parent', () => {
+  const a = art('제9조', '', '원 계약 제1조의2 및 제3조. 신탁계약 제7조.');
+  const refs = core.refs(a);
+  assert.ok(refs.has('제1조의2'));
+  assert.ok(!refs.has(1));
+  assert.ok(refs.has(3));
+  assert.ok(refs.has(7));
+  assert.equal(core.artNo(art('제 1 조의 2')), 1);
+});
+
+test('similarity caching does not mutate inputs and updates when text changes', () => {
+  const a = Object.freeze(art('제1조', '목적', '가나다라마바사'));
+  const b = art('제1조', '목적', '가나다라마바사');
+  const initial = core.sim(a, b);
+  b.title = '정산'; b.text = '하하하호호호';
+  assert.ok(core.sim(a, b) < initial);
+  assert.equal(a._b, undefined);
+});
+
+test('normal word diff and HTML escaping roundtrip ALL original characters', () => {
+  const a = '가나다  <script>\r\n"A" & B\t끝';
+  const b = '가나다  <div>\r\n"A" & C\t끝';
+  const d = core.wdiff(a, b);
+  assert.equal(recover(d[0]), a); assert.equal(recover(d[1]), b);
+  assert.ok(!d[0].includes('<script>'));
+  assert.equal(d.detailOmitted, false);
+});
+
+test('large differing clauses bound quadratic work and preserve full inputs in fallback', () => {
+  const a = 'prefix ' + Array.from({ length: 10000 }, (_, i) => 'left' + i).join(' \n') + ' suffix';
+  const b = 'prefix ' + Array.from({ length: 10000 }, (_, i) => 'right' + i).join(' \n') + ' suffix';
+  const d = core.wdiff(a, b);
+  assert.equal(d.detailOmitted, true);
+  assert.equal(d.cells, 0);
+  assert.ok(d.note.includes('생략'));
+  assert.equal(recover(d[0]), a); assert.equal(recover(d[1]), b);
+});
+
+test('large common prefixes/suffixes use a small exact diff, not an unnecessary fallback', () => {
+  const prefix = '공통 '.repeat(12000), suffix = '\n끝 '.repeat(1000);
+  const a = prefix + '변경 전' + suffix, b = prefix + '변경 후' + suffix;
+  const d = core.wdiff(a, b);
+  assert.equal(d.detailOmitted, false);
+  assert.ok(d.cells < core.limits.MAX_DIFF_CELLS);
+  assert.equal(recover(d[0]), a); assert.equal(recover(d[1]), b);
+});
+
+test('FLOOR is part of NW optimization, not a split after an invalid diagonal won', () => {
+  const docs = ['abcd efgh', 'abcd uvwx', 'zzzz qqqq', 'uvwx efgh', 'abcd efgh zzzz'];
+  for (let k = 0; k < docs.length; k++) {
+    const A = [art('제1조', '', docs[k]), art('제2조', '', docs[(k + 1) % docs.length]), art('제3조', '', docs[(k + 2) % docs.length])];
+    const B = [art('제1조', '', docs[(k + 3) % docs.length]), art('제2조', '', docs[k]), art('제3조', '', docs[(k + 4) % docs.length])];
+    const rows = core.align(A, B);
+    const D = Array.from({ length: 4 }, () => Array(4).fill(-Infinity)); D[0][0] = 0;
+    for (let i = 0; i <= 3; i++) for (let j = 0; j <= 3; j++) {
+      if (i) D[i][j] = Math.max(D[i][j], D[i - 1][j] - core.GAP);
+      if (j) D[i][j] = Math.max(D[i][j], D[i][j - 1] - core.GAP);
+      if (i && j) { const s = core.sim(A[i - 1], B[j - 1]); if (s >= core.FLOOR) D[i][j] = Math.max(D[i][j], D[i - 1][j - 1] + s); }
+    }
+    assert.ok(Math.abs(rows.reduce((n, r) => n + (r.L && r.R ? r.score : -core.GAP), 0) - D[3][3]) < 1e-9);
+    assert.ok(rows.filter(r => r.L && r.R).every(r => r.score >= core.FLOOR));
+  }
+});
+
+test('sample version datasets retain all verified matching pairs', () => {
+  const versions = datasets.find(s => s.mode === 'version').versions;
+  const counts = [];
+  for (const [i, j] of [[0, 1], [1, 2], [2, 3], [0, 3]]) {
+    const A = versions[i].articles, B = versions[j].articles, rows = core.align(A, B);
+    const pairs = rows.filter(r => r.L && r.R);
+    counts.push(pairs.length);
+    assert.ok(pairs.every(r => r.L.uid === r.R.uid));
+    assert.equal(rows.filter(r => r.L).length, A.length);
+    assert.equal(rows.filter(r => r.R).length, B.length);
+    assert.ok(rows.every(r => r.evidence.legalCertainty === false));
+  }
+  assert.deepEqual(counts, [42, 43, 44, 43]);
+});
+
+test('all existing datasets roundtrip through lossless parser', () => {
+  for (const set of datasets) for (const v of set.versions) {
+    const raw = v.articles.map(a => `${a.label}(${a.title})\n${a.text}`).join('\n');
+    const parsed = core.parseArticles(raw);
+    assert.equal(parsed.length, v.articles.length, `${set.name}: ${v.label}`);
+    assert.deepEqual(parsed.map(a => a.label), v.articles.map(a => a.label));
+    lossless(raw, parsed);
+  }
+});
+
+test('override explicit references work out of order and in both directions of 1:N', () => {
+  const A = [art('제1조', '일'), art('제2조의3', '이'), art('제3조', '삼')];
+  const B = [art('제9조', '', '원계약 제3조 및 제1조에도 불구하고 변경.'), art('제4조', '', '본 계약 제2조의3을 변경.'), art('제5조', '', '원 도급계약 제1조를 보완.')];
+  const rows = core.alignOverride(A, B);
+  assert.deepEqual(rows.filter(r => r.L && r.R).map(r => [r.L.label, r.R.label]), [
+    ['제1조', '제9조'], ['제1조', '제5조'], ['제2조의3', '제4조'], ['제3조', '제9조']]);
+  assert.ok(rows.every(r => r.reviewRequired && !r.legalCertainty));
+  assert.ok(rows.every(r => r.evidence.type === 'explicit-reference'));
+});
+
+test('manual links override suggestions and [] is the only confirmed-no-match state', () => {
+  const A = [art('제1조', '', '신탁특약에서 정하는 업무'), art('제2조'), art('제3조')];
+  const B = [art('제8조', '', '원계약 제1조.'), art('제9조', '', '별도')];
+  const rows = core.alignOverride(A, B, { '제1조': [], '제2조': ['제9조', '제8조'], '제3조': ['제9조'] });
+  const none = rows.find(r => r.L.label === '제1조');
+  assert.equal(none.absenceConfirmed, true); assert.equal(none.evidence.type, 'manual-none');
+  assert.equal(none.status, 'unmet');
+  assert.equal(rows.filter(r => r.L.label === '제2조').length, 2);
+  assert.equal(rows.filter(r => r.R && r.R.label === '제9조').length, 2);
+});
+
+test('invalid manual references warn and do not silently restore automatic matches', () => {
+  const rows = core.alignOverride([art('제1조')], [art('제9조', '', '원계약 제1조')], { '제1조': ['제404조'], '제999조': [] });
+  assert.ok(rows.warn.length >= 2);
+  assert.equal(rows.find(r => r.L).R, null);
+  assert.equal(rows.find(r => r.L).absenceConfirmed, false);
+});
+
+test('unmatched delegated clauses and false similarity candidates remain review warnings', () => {
+  const none = core.alignOverride([art('제1조', '업무', '신탁특약에서 정하는 업무')], [art('제9조', '외국어', 'zzzxxxqqq')]);
+  const r = none.find(x => x.L);
+  assert.equal(r.status, 'unmet'); assert.equal(r.matchState, 'unresolved');
+  assert.equal(r.absenceConfirmed, false); assert.equal(r.reviewRequired, true);
+  const candidate = core.alignOverride([art('제1조', '권리와 의무', '계약의 이행')], [art('제9조', '권리와 의무', '전혀 다른 책임')]).find(x => x.L && x.R);
+  assert.ok(candidate); assert.equal(candidate.evidence.type, 'similarity-candidate');
+  assert.equal(candidate.matchState, 'candidate'); assert.equal(candidate.reviewRequired, true);
+  assert.equal(candidate.legalCertainty, false);
+});
+
+test('existing override samples expose uncertainty and all explicit references, not legal certainty', () => {
+  const set = datasets.find(s => s.mode === 'override');
+  const A = set.versions[0].articles, B = set.versions[1].articles;
+  const rows = core.alignOverride(A, B);
+  for (const b of B) for (const label of core.refs(b).labels) {
+    const a = A.find(x => x.label === label);
+    if (a) assert.ok(rows.some(r => r.L === a && r.R === b));
+  }
+  for (const a of A) assert.ok(rows.some(r => r.L === a));
+  for (const b of B) assert.ok(rows.some(r => r.R === b));
+  assert.ok(rows.every(r => !r.legalCertainty));
+  assert.ok(rows.filter(r => !r.R).every(r => !r.absenceConfirmed && r.reviewRequired));
+  assert.ok(A.some(core.delegated));
+});
+
+test('review preserves source labels/references and reports duplicate and dangling labels', () => {
+  const a = art('제1조', '목적', '본 계약 제3조 및 제4조의2를 따른다.');
+  const b = art('제3조', '절차', '원문');
+  const rows = [{ L: a, R: a, status: 'same' }, { L: b, R: b }, { L: art('제3조', '중복', '다름'), R: null }];
+  const review = core.buildReview(rows);
+  assert.deepEqual(review.articles.map(a => a.label), ['제1조', '제3조', '제3조']);
+  assert.equal(review.articles[0].text, a.text);
+  assert.ok(review.issues.some(i => i.code === 'duplicate-label'));
+  assert.ok(review.issues.some(i => i.code === 'dangling-reference' && i.to === '제4조의2'));
+  assert.equal(a.label, '제1조');
+  const excluded = core.buildReview(rows, new Map([[1, 'X'], [2, 'X']]));
+  assert.equal(excluded.articles.length, 1);
+  assert.ok(excluded.issues.some(i => i.code === 'dangling-reference' && i.to === '제3조'));
+});
+
+test('review preserves parsing warnings even if all uncertain rows are excluded', () => {
+  const A = core.parseArticles('서문\n제1조(목적) A');
+  const rows = core.align(A, []);
+  const review = core.buildReview(rows, { 0: 'X' });
+  assert.ok(review.issues.some(i => i.code === 'source-warning'));
+});
+
+test('blank and scope scanners remain available without treating local definitions as errors', () => {
+  const arts = [art('제1조', '', '연 [ ]% 매월 ______원 년 월 일. 수익자(우선수익자를 포함하지 아니한다)')];
+  assert.equal(core.scanBlanks(arts).length, 3);
+  assert.equal(core.scanScope(arts).length, 1);
+});
+
+test('empty arrays and oversized alignment return complete input coverage with warnings', () => {
+  assert.equal(core.align([], []).length, 0);
+  const A = Array.from({ length: 1001 }, (_, i) => art(`제${i + 1}조`, '제목', '본문'));
+  const rows = core.align(A, A);
+  assert.equal(rows.length, 2002);
+  assert.ok(rows.warn.length);
+  assert.ok(rows.every(r => !r.absenceConfirmed));
+});
+
+test('nested and fullwidth title parentheses retain exact body boundaries', () => {
+  for (const heading of ['제13조(채권(채무) 상환의 정의)', '제13조（채권(채무) 상환의 정의）']) {
+    const raw = heading + '\n원문 본문 끝표식';
+    const a = core.parseArticles(raw);
+    assert.equal(a.length, 1);
+    assert.equal(a[0].title, '채권(채무) 상환의 정의');
+    assert.equal(a[0].text, '\n원문 본문 끝표식');
+    assert.equal(a[0].source.bodyStart, heading.length);
+    lossless(raw, a);
+  }
+});

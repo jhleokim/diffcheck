@@ -7,14 +7,21 @@
     <div class="acc" id="acc"></div>
   </div>
 
+  <div class="safety-note" role="note">검토 보조용 프로토타입 · 샘플 협상/특약은 합성 데이터 · 정렬·점검 결과는 후보이며 법률 판단이 아닙니다</div>
   <div class="body">
     <aside class="rail">
       <div class="rail-h"><span>버전 타임라인</span><span id="vcount"></span></div>
       <div class="vlist" id="vlist"></div>
       <div class="rail-f">
         <div class="dz" id="dz">계약서 파일을 여기로<br>끌어다 놓으세요<br><span style="opacity:.7">.hwpx · .docx</span></div>
+        <input type="file" id="contractFile" accept=".hwpx,.docx,.txt,.md" hidden>
+        <button class="btn" id="btnFile">계약서 파일 열기</button>
         <button class="btn" id="btnPaste">붙여넣기로 버전 추가</button>
         <button class="btn" id="btnCmp" disabled>대비표 만들기</button>
+        <div class="work-actions"><button class="btn" id="btnSaveWork">작업 파일 저장</button><button class="btn" id="btnLoadWork">작업 복원</button></div>
+        <input type="file" id="workspaceFile" accept=".json,.diffcheck.json" hidden>
+        <span id="saveStatus" role="status">자동저장 준비</span>
+        <small class="save-note">원문·검토내용은 이 브라우저에만 저장됩니다. 공유 PC 사용에 주의하고 작업 파일을 백업하세요.</small>
       </div>
     </aside>
 

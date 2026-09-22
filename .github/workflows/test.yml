@@ -1,0 +1,20 @@
+name: Offline regression tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run regression suites without installing packages
+        run: node --test experiments/timemachine/tests/*.test.cjs
+      - name: Rebuild the self-contained offline app
+        run: node experiments/timemachine/build.cjs
+      - name: Check committed build is current
+        run: git diff --exit-code -- experiments/timemachine/timemachine.html
