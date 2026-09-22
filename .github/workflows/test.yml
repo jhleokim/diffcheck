@@ -18,3 +18,7 @@ jobs:
         run: node experiments/timemachine/build.cjs
       - name: Check committed build is current
         run: git diff --exit-code -- experiments/timemachine/timemachine.html
+      - name: Prepare the static Worker assets without deploying
+        run: |
+          node scripts/build-deploy.cjs
+          cmp dist/index.html experiments/timemachine/timemachine.html

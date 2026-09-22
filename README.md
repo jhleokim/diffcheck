@@ -33,3 +33,7 @@ Python 표준 라이브러리만 사용하는 동등 빌드 `build.py`도 있습
 - React/FastAPI/SQLite 기반 정식 제품 설계는 향후 계획이며 현재 구현과 구분합니다.
 
 [프로토타입 설명](experiments/timemachine/README.md) · [수정 내역](docs/CHANGELOG-2026-09-23.md) · [기존 설계](docs/DESIGN-DRAFT.md)
+
+## 기존 Cloudflare 빌드 연동
+
+`wrangler.jsonc`의 커스텀 빌드가 `dist/index.html`만 생성합니다. 기존 `npx wrangler versions upload` 설정에서 저장소 원문·테스트 자료를 배포하지 않습니다. 버전 업로드와 운영 트래픽 전환은 별도이며, 운영 전환은 수행하지 않았습니다.

@@ -47,3 +47,7 @@ Node와 Python 빌드 결과는 바이트 단위로 일치했다. 생성 HTML은
 ## 남은 제품 범위와 한계
 
 실제 사업장 특약/체결 전후 쌍은 제공되지 않았다. 합성 특약 테스트를 실무 법률검증으로 간주하지 않는다. 실제 Microsoft Word의 페이지 렌더링은 확인하지 않았으며 구조 재개방만 검증했다. HWPX/DOCX의 원본 레이아웃·수정 이력·표 의미를 보존하는 편집기가 아니고, PDF/HWP/OCR은 미지원이다. 원본 문서를 보관하고 중요한 법적 판단은 원문과 함께 검토해야 한다.
+
+## 기존 Cloudflare 연동의 설정 누락 수정
+
+첫 커밋의 GitHub 회귀 테스트는 성공했지만, 별도의 기존 Workers Builds 검사에서 `Missing entry-point to Worker script or to assets directory`가 확인됐다. 루트 `wrangler.jsonc`와 `scripts/build-deploy.cjs`를 추가하여 기존 `npx wrangler versions upload`가 자체 완결형 `dist/index.html`만 업로드하도록 했다. 저장소 원문·테스트·계약 자료는 배포 자산에 포함하지 않는다. 운영 트래픽을 전환하는 `wrangler deploy`는 실행하지 않았다.
