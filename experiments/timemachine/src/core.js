@@ -260,8 +260,15 @@
     }
     return null;
   }
-  // 외부 문서 이름으로 끝난 윗줄에서 이어진 문장의 꼬리. 줄 처음에 와도 조 제목이 아니다.
-  const WRAPPED_CITATION = /^[ \t]*(?:[,·ㆍ]|(?:및|또는|내지)\s|(?:의\s*)?규정(?:에|을)|제\s*\d+\s*[항호])/;
+  const CITATION_SUFFIX = /^(?:에(?:도|서|\s*따|\s*의|\s*정|\s*규)|의(?!\s*\d)|을|를|과|와|부터|까지|내지|및|제\s*\d+\s*[항호])/;
+  // 아래 넷은 윗줄이 외부 문서 이름으로 끝났을 때만 쓴다.
+  // 조 제목 바로 뒤에는 올 수 없는 꼬리. '이'는 '제1조(목적)이 계약은…'일 수 있어 뒷말까지 본다.
+  const WRAPPED_CITATION = /^(?:[ \t]*(?:[,·ㆍ]|(?:의\s*)?규정(?:에|을)|제\s*\d+\s*[항호]|[(（]\s*이하)|\s*(?:(?:및|또는|내지)\s|등(?:에|의|을|은|이|\s*관))|에(?:\s|는|의)|[은는가]\s|으?로(?:\s|서|써)|상의\s|이\s*(?:정[하한해]|적용|준용|규정[하한된되])|\s*[\r\n]\s*(?:에(?:\s|서|는|의|따)|[는를]\s))/;
+  // 본문의 첫말일 수도 있는 꼬리.
+  const MAYBE_CITATION = /^(?:만\s|\s*(?:위반|위배|각\s*호|단서|전단(?!지)|후단|본문[에의]|소정의|관련(?!\s*법)))/;
+  // 계약서의 표제는 법령 이름이나 '이 계약'으로 끝나지 않는다. '산정방법', '시공공법'은 법령이 아니다.
+  const NOT_A_TITLE = /(?:(?:^|[^방공기])법|법률|시행령|시행규칙|조례|[본이]\s*계약서?)[」』”"’'》>\s]*$/;
+  const WRAPPED_TITLE = /^[ \t]*(?:[(（](?:[^()（）]|[(（][^()（）]*[)）]){0,120}[)）]|[【〔［\[<〈][^】〕］\]>〉]{0,120}[】〕］\]>〉])/;
   // 표제·장 제목처럼 홀로 선 줄 바로 아래인지 본다. 줄바꿈된 문장이면 윗줄 어딘가에 쉼표나 조사가 남는다.
   function belowStandaloneLine(above) {
     const lines = above.split(/\r\n|\r|\n/); lines.pop();
@@ -270,6 +277,13 @@
     for (; line !== undefined && line.trim() && !/[.。]\s*$/.test(line); line = lines.pop())
       if (line.length > 60 || /[,;，；]|(?:[은는을를]|하여|따라)(?:\s|$)/.test(line)) return false;
     return true;
+  }
+  // 앞서 읽은 조에 이어지는 번호인지 본다. 문장 속에 인용한 법조문 번호는 대개 이 순서에 맞지 않는다.
+  function inOrder(number, hits, standalone) {
+    const [no, sub] = number, before = h => sub ? h.number[0] === no && h.number[1] === (sub > 2 ? sub - 1 : 0) : h.number[0] === no - 1;
+    if (no === 1 && !sub) return true;
+    if (!hits.length) return standalone;
+    return before(hits[hits.length - 1]) || hits.some(before) && !hits.some(h => h.number[0] === no && h.number[1] === sub);
   }
   function parseArticles(raw) {
     const text = str(raw), warn = [], hits = [], quoted = quoteRanges(text); let quoteAt = 0;
@@ -286,21 +300,24 @@
       while (quoteAt < quoted.ranges.length && quoted.ranges[quoteAt][1] <= start) quoteAt++;
       const inQuote = quoteAt < quoted.ranges.length && quoted.ranges[quoteAt][0] <= start && quoted.ranges[quoteAt][1] > start;
       let kind = contextKind(text.slice(Math.max(0, start - 160), start));
-      const after = text.slice(headingEnd);
+      const after = text.slice(headingEnd), number = [+m[1], +(m[2] || 0)];
       // 윗줄이 '계약서·약관·기준'으로 끝나도 줄 처음의 조 제목은 인용이 아니다. 문장이 줄바꿈된 흔적이 있을 때만 인용으로 남긴다.
-      if (kind && atLineStart && !WRAPPED_CITATION.test(after)) {
-        const titled = /^[ \t]*[(（【〔［\[<〈]/.test(text.slice(labelEnd, labelEnd + 20));
-        if (titled || belowStandaloneLine(text.slice(Math.max(0, lineStart - 400), lineStart))) kind = null;
+      if (kind && atLineStart) {
+        const above = text.slice(Math.max(0, lineStart - 400), lineStart), below = text.slice(labelEnd, labelEnd + 200);
+        const titled = /^[ \t]*[(（【〔［\[<〈]/.test(below), tail = titled ? below.replace(WRAPPED_TITLE, '') : below;
+        const standalone = belowStandaloneLine(above);
+        // 흔적이 하나뿐이면 조문, 둘 이상이면 줄바꿈된 인용으로 본다.
+        const signs = [!standalone || NOT_A_TITLE.test(above), !inOrder(number, hits, standalone), MAYBE_CITATION.test(tail)];
+        if ((titled || standalone) && !CITATION_SUFFIX.test(tail) && !WRAPPED_CITATION.test(tail) && signs.filter(Boolean).length < 2) kind = null;
       }
-      const citationSuffix = /^(?:에(?:도|서|\s*따|\s*의|\s*정|\s*규)|의(?!\s*\d)|을|를|과|와|부터|까지|내지|및|제\s*\d+\s*[항호])/.test(after);
-      if (inQuote || kind || citationSuffix) {
+      if (inQuote || kind || CITATION_SUFFIX.test(after)) {
         if (titleMatch || atLineStart) warn.push(`인용 조문 후보를 경계에서 제외하고 원문에 보존했습니다: ${labelOf(m[0])} (위치 ${start})`);
         continue;
       }
       const parserWarnings = [];
       if (!atLineStart) parserWarnings.push(`줄 중간의 조 제목입니다. 경계를 확인하세요: ${labelOf(m[0])}`);
       if (!titleMatch) parserWarnings.push(`괄호 제목 없는 조문 후보입니다. 경계를 확인하세요: ${labelOf(m[0])}`);
-      const number = [+m[1], +(m[2] || 0)], prior = hits[hits.length - 1];
+      const prior = hits[hits.length - 1];
       if (prior && (number[0] < prior.number[0] || number[0] === prior.number[0] && number[1] <= prior.number[1]))
         parserWarnings.push(`중복 또는 역행 조 번호를 삭제하지 않고 보존했습니다: ${labelOf(m[0])}`);
       warn.push(...parserWarnings);

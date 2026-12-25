@@ -338,7 +338,45 @@ test('citations inside a sentence stay out of the boundaries even when the line 
   }
 });
 
-const cover = (amount, end) => `공사도급계약서\n도급인: 갑 주식회사\n수급인: 을 주식회사\n계약금액: 금 ${amount}원\n준공일: ${end}\n\n제1장 총칙\n제1조(목적) 이 계약의 목적을 정한다.\n제2조(기간) 1년\n제2장 지급기준\n제3조(관할) 서울중앙지방법원\n위 계약을 증명하기 위하여 2부를 작성한다.\n[별첨1] 공사 내역\n1. 철근콘크리트공사\n`;
+test('a wrapped citation with a bracketed title is not an article whatever words follow it', () => {
+  const before = '제1조(목적) 이 계약의 목적은 다음과 같다.\n제2조(책임) ', labels = raw => core.parseArticles(raw).map(a => a.label);
+  const tails = [' 위반 시 책임진다.', '\n위반 시 책임진다.', '에 근거하여 처리한다.', '에 해당하는 경우', '에 위반하여', '\n에 따른 책임', ' 각 호의 사유', ' 단서에 따른다.', ' 본문에 따른다.', ' 등에 따른다.', '\n등에 따른다.', '\n및 제29조에 따른다.',
+    '상의 감액', '가 적용된다.', '은 적용하지 않는다.', '이 정하는 책임', '로 정한 기간', '만 적용한다.', '(이하 "해당 조"라 한다)에 따른다.', ' 관련 분쟁은 협의한다.'];
+  for (const eol of ['\n', '\r\n']) for (const head of ['건설산업기본법', '수급인이 「건설산업기본법」', '하자 발생 시 건설산업기본법 시행령', '당사자가 체결한 신탁계약', '이 계약'])
+    for (const cited of ['제28조(하자담보책임)', '제28조(건설공사 수급인 등의\n하자담보책임)', '제28조의2(직접 시공)']) for (const tail of tails) {
+      const raw = (before + head + '\n' + cited + tail + '\n제3조(효력) 끝').replace(/\n/g, eol), arts = core.parseArticles(raw);
+      assert.deepEqual(arts.map(a => a.label), ['제1조', '제2조', '제3조'], JSON.stringify(head + '|' + cited + tail));
+      lossless(raw, arts);
+    }
+  // 인용한 번호가 마침 다음 조 번호와 같아도 꼬리로 구분한다.
+  assert.deepEqual(labels(before + '건설산업기본법\n제3조(기본이념) 위반 시 책임진다.\n제3조(효력) 끝'), ['제1조', '제2조', '제3조']);
+  // 이 계약에 같은 번호의 조가 있어도 검토본이 중복 번호로 막히지 않는다.
+  const doc = Array.from({ length: 30 }, (_, i) => `제${i + 1}조(제목${i + 1}) ` + (i === 1 ? '하자가 발견된 경우 건설산업기본법\n제28조(건설공사 수급인 등의 하자담보책임) 위반 시 책임을 진다.' : '본문')).join('\n');
+  const arts = core.parseArticles(doc);
+  assert.equal(arts.length, 30);
+  assert.ok(!core.buildReview(core.align(arts, arts)).issues.some(i => i.code === 'duplicate-label'));
+});
+
+test('real articles below a title, a chapter heading or a list of statutes are kept', () => {
+  const before = '제1조(목적) 이 계약의 목적을 정한다.\n제2조(책임) 책임을 정한다.\n';
+  for (const [raw, expected] of [
+    ['공사도급계약서\n제1조(목적)이 계약은 목적을 정한다.\n제2조(기간) 1년', '1 2'], ['운영규정\n제1조(목적)\n이 규정은 목적을 정한다.\n제2조(적용) 전체', '1 2'],
+    ['공사도급계약서\n제1조(의무)\n을은 갑에게 이행한다.\n제2조(협의)\n상의하여 정한다.', '1 2'], ['이용약관\n제1조(자격)\n만 19세 이상으로 한다.\n제2조(비용) 등기 비용은 을이 낸다.', '1 2'],
+    ['공사도급계약서\n제1조(공사의\n범위) 범위를 정한다.\n제2조(기간) 1년', '1 2'], ['공사도급계약서\n제5조(대금) 10억원\n제6조(기간) 1년', '5 6'],
+    ['하도급거래 공정화에 관한 법률\n제13조(하도급대금의 지급 등) ① 지급한다.\n제14조(직접 지급) ① 지급한다.', '13 14'],
+    [before + '제2장 지급기준\n제3조(제재) 위반 시 손해를 배상한다.', '1 2 3'], [before + '제2장 지급기준\n제3조(해제) 각 호의 사유가 있으면 해제한다.', '1 2 3'],
+    [before + '제3장 하자담보 기준\n제9조(하자) 2년', '1 2 9'], [before + '제3장 대금 산정방법\n제9조(하자) 2년', '1 2 9'],
+    [before + '1. 건설산업기본법\n2. 하도급거래 공정화에 관한 법률\n제3조(준수) 관련 법령을 지킨다.', '1 2 3'], [before + '적용 법령: 민법, 건설산업기본법\n제3조(효력)\n① 유효하다.', '1 2 3'],
+    [before + '1. 신탁법\n제2조의2(특례) 특례를 둔다.\n2. 민법\n제2조의3(기타) 기타', '1 2 2의2 2의3'],
+    [before + '[별첨1] 관리규정\n제1조(목적) 이 규정은 안전을 정한다.\n제2조(범위) 범위는, 하자보수기준\n제3조(담당) 1명', '1 2 1 2 3']
+  ]) for (const eol of ['\n', '\r\n']) {
+    const text = raw.replace(/\n/g, eol), arts = core.parseArticles(text);
+    assert.equal(arts.map(a => a.label.replace(/[제조]/g, '')).join(' '), expected, JSON.stringify(raw));
+    lossless(text, arts);
+  }
+});
+
+const cover = (amount, end) =>`공사도급계약서\n도급인: 갑 주식회사\n수급인: 을 주식회사\n계약금액: 금 ${amount}원\n준공일: ${end}\n\n제1장 총칙\n제1조(목적) 이 계약의 목적을 정한다.\n제2조(기간) 1년\n제2장 지급기준\n제3조(관할) 서울중앙지방법원\n위 계약을 증명하기 위하여 2부를 작성한다.\n[별첨1] 공사 내역\n1. 철근콘크리트공사\n`;
 
 test('cover and preamble changes are compared as their own row, never reported as identical', () => {
   const A = core.parseArticles(cover('1,000,000,000', '2026-03-31')), B = core.parseArticles(cover('1,500,000,000', '2026-09-30'));
