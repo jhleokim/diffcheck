@@ -233,6 +233,21 @@ for (const format of ['hwpx','docx']) test(`actual ${format.toUpperCase()} impor
   assert.match(data[0].before,/1\/1000/);assert.match(data[0].after,/3\/1000/);
 });
 
+test('actual exports carry a changed cover into the comparison table and the chosen cover into the contract', {timeout:15000}, async () => {
+  const h=harness();
+  const load=async amount => h.api.parseArticles(await h.api.readContract(fakeFile('계약.docx',await fixtureDocx(h,['공사도급계약서',`계약금액: 금 ${amount}원`,'제1조(목적)','본문']))));
+  const before=await load('10억'),after=await load('15억');
+  h.api.setVersions([version(before,'전'),version(after,'후')],1);
+  await h.api.exportCompare(0,1);
+  const table=(await inspectExport(h,h.saves[0],true)).xml;
+  assert.match(table,/변경 1건/);assert.match(table,/금 10억원/);assert.match(table,/금 15억원/);
+  // 좌측 서문을 채택하면 우측 회차의 서문이 아니라 채택한 서문이 나간다.
+  const core=h.context.DiffcheckCore, review=core.buildReview(core.align(before,after),{0:'L'});
+  await h.api.exportContract(review.articles);
+  const contract=(await inspectExport(h,h.saves[1])).xml;
+  assert.match(contract,/금 10억원/);assert.doesNotMatch(contract,/금 15억원/);
+});
+
 test('actual comparison export contains full original before/after bodies and labels in OOXML table', {timeout:15000}, async () => {
   const h=harness();
   const before=h.api.parseArticles(paragraphLines.join('\n'));

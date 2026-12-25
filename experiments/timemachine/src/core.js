@@ -127,11 +127,22 @@
     rows.sources = [A.source, B.source].filter(Boolean); rows.reviewRequired = rows.warn.length > 0 || rows.some(r => r.reviewRequired);
     return rows;
   }
+  // 첫 조 앞의 글(표제·당사자·계약금액·기간·제1장 제목)은 조문이 아니지만 비교에서 빠지면 안 된다. 가상의 조문 한 건으로 다룬다.
+  function preambleOf(arts) {
+    const text = str(arts && arts.source && arts.source.preamble);
+    return text.trim() ? { label: '서문·표지', title: '', text } : null;
+  }
+  function preambleRow(A, B) {
+    const L = preambleOf(A), R = preambleOf(B); if (!L && !R) return [];
+    const exact = !!L && !!R && L.text === R.text, score = exact ? 1 : cos(ngrams(L && L.text), ngrams(R && R.text));
+    return [decorate(L, R, score, { type: exact ? 'exact-text' : 'preamble-text',
+      note: exact ? '문자열 일치이며 법적 동일성 판정이 아닙니다.' : '첫 조 앞의 글이 다릅니다. 당사자·금액·기간을 검토하세요.' }, { part: 'preamble', reviewRequired: !exact })];
+  }
   function align(A, B) {
-    const n = A.length, m = B.length;
+    const n = A.length, m = B.length, preamble = preambleRow(A, B);
     if ((n + 1) * (m + 1) > MAX_ALIGN_CELLS) {
       const evidence = { type: 'unresolved', reason: 'alignment-resource-limit', note: '정렬 상세 생략. 미매칭은 부재의 증거가 아닙니다.' };
-      return rowMetadata([...A.map(a => decorate(a, null, 0, evidence)), ...B.map(b => decorate(null, b, 0, evidence))], A, B, 'version', ['조문 수가 많아 자동 정렬을 생략했습니다. 모든 조문은 보존됩니다.']);
+      return rowMetadata([...preamble, ...A.map(a => decorate(a, null, 0, evidence)), ...B.map(b => decorate(null, b, 0, evidence))], A, B, 'version', ['조문 수가 많아 자동 정렬을 생략했습니다. 모든 조문은 보존됩니다.']);
     }
     const P = Array.from({ length: n + 1 }, () => new Uint8Array(m + 1));
     const SIM = Array.from({ length: n }, () => new Float64Array(m));
@@ -161,7 +172,7 @@
       } else if (p === 2) out.push(decorate(A[--i], null, 0, { type: 'unresolved', note: '대응 후보 미확인. 삭제 또는 부재를 확정하지 않습니다.' }));
       else out.push(decorate(null, B[--j], 0, { type: 'unresolved', note: '대응 후보 미확인. 신규 조문임을 확정하지 않습니다.' }));
     }
-    return rowMetadata(out.reverse(), A, B, 'version');
+    return rowMetadata([...preamble, ...out.reverse()], A, B, 'version');
   }
   const RE_DELEG = /(?:신탁\s*특약|특약(?:사항)?)[^.。]{0,60}?정(?:하|한|해|할)/;
   const delegated = a => !!a && RE_DELEG.test(str(a.text));
@@ -176,6 +187,9 @@
       if (!bodyLabels.has(lab)) warnings.push(`${B[i].label}의 원계약 참조 ${lab}를 본문에서 찾지 못했습니다.`);
     const duplicateBody = duplicates(A), duplicateSpecial = duplicates(B);
     for (const d of [...duplicateBody, ...duplicateSpecial]) warnings.push(`중복 조 번호: ${d.label}. 연결 대상을 검토하세요.`);
+    const preambleA = preambleOf(A), preambleB = preambleOf(B);
+    if (preambleA || preambleB) out.push(decorate(preambleA, preambleB, 0, { type: 'not-compared',
+      note: '본문과 특약의 서문·표지는 서로 대응하는 글이 아니어서 대조하지 않았습니다. 양쪽 원문을 직접 확인하세요.' }, { part: 'preamble', status: 'review', matchState: 'not-compared' }));
     for (const a of A) {
       const key = labelOf(a.label), isManual = manual.has(key); let links = [];
       if (isManual) {
@@ -307,7 +321,7 @@
     for (let i = 1; i < hits.length; i++) if (hits[i].number[0] > hits[i - 1].number[0] + 1)
       warn.push(`조 번호 간격이 있습니다: ${hits[i - 1].label} → ${hits[i].label}. 원문 또는 부분 발췌 여부를 확인하세요.`);
     const preambleEnd = hits.length ? hits[0].start : text.length;
-    if (text.slice(0, preambleEnd).trim()) warn.push('조문 앞의 서문/미분류 텍스트가 있습니다. source.preamble을 별도로 검토하세요.');
+    if (text.slice(0, preambleEnd).trim()) warn.push("첫 조 앞의 글은 '서문·표지' 한 건으로 비교합니다. 그 안에 조문이 섞여 있지 않은지 확인하세요.");
     const source = { raw: text, preamble: text.slice(0, preambleEnd), preambleStart: 0, preambleEnd,
       offsetUnit: 'utf-16', format: 'text', lossless: true, complete: hits.length > 0 && warn.length === 0, warnings: warn };
     // complete means no parser warnings, never a finding of legal completeness.
@@ -350,7 +364,7 @@
     return Object.assign(out, { warn: warningList(arts), reviewRequired: out.length > 0 || warningList(arts).length > 0 });
   }
   function buildReview(rows, choices = {}) {
-    const articles = [], issues = [];
+    const articles = [], issues = []; let preamble = '';
     rows.forEach((r, i) => {
       const choice = choices instanceof Map ? choices.get(i) : choices[i];
       const side = choice == null ? (r.R ? 'R' : 'L') : choice;
@@ -358,12 +372,13 @@
       if (side !== 'L' && side !== 'R') { issues.push({ code: 'invalid-choice', row: i, choice: side }); return; }
       const picked = r[side];
       if (!picked) { issues.push({ code: 'missing-choice', row: i, side }); return; }
-      articles.push({ ...picked }); // NEVER renumber or rewrite self references.
+      if (r.part === 'preamble') preamble = picked.text;
+      else articles.push({ ...picked }); // NEVER renumber or rewrite self references.
       if (r.reviewRequired) issues.push({ code: 'alignment-review-required', row: i, label: picked.label, evidence: r.evidence });
     });
     const warnings = [...new Set([...(rows.warn || []), ...warningList(articles)])];
     articles.warn = warnings;
-    articles.source = { derived: true, sources: rows.sources || [], warnings, lossless: false };
+    articles.source = { derived: true, preamble, sources: rows.sources || [], warnings, lossless: false };
     for (const warning of warnings) issues.push({ code: 'source-warning', message: warning });
     const scan = scanRefs(articles);
     for (const d of scan.duplicates) issues.push({ code: 'duplicate-label', ...d });
@@ -371,7 +386,7 @@
     if (rows.mode === 'override') issues.push({ code: 'override-not-consolidated', message: '본문과 특약의 연결은 통합 계약서가 아닙니다. 채택 범위와 중복을 검토하세요.' });
     return { articles, issues };
   }
-  return { ngrams, cos, contain, refs, artNo, sim, align, alignOverride, esc, wdiff, parseArticles,
+  return { ngrams, cos, contain, refs, artNo, sim, preambleOf, align, alignOverride, esc, wdiff, parseArticles,
     scanBlanks, scanRefs, scanScope, buildReview, RE_DELEG, delegated,
     limits: Object.freeze({ MAX_DIFF_CELLS, MAX_DIFF_TOKENS, MAX_ALIGN_CELLS }), GAP, FLOOR };
 });

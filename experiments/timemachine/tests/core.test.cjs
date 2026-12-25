@@ -337,3 +337,65 @@ test('citations inside a sentence stay out of the boundaries even when the line 
     lossless(raw, arts);
   }
 });
+
+const cover = (amount, end) => `공사도급계약서\n도급인: 갑 주식회사\n수급인: 을 주식회사\n계약금액: 금 ${amount}원\n준공일: ${end}\n\n제1장 총칙\n제1조(목적) 이 계약의 목적을 정한다.\n제2조(기간) 1년\n제2장 지급기준\n제3조(관할) 서울중앙지방법원\n위 계약을 증명하기 위하여 2부를 작성한다.\n[별첨1] 공사 내역\n1. 철근콘크리트공사\n`;
+
+test('cover and preamble changes are compared as their own row, never reported as identical', () => {
+  const A = core.parseArticles(cover('1,000,000,000', '2026-03-31')), B = core.parseArticles(cover('1,500,000,000', '2026-09-30'));
+  const rows = core.align(A, B), changed = rows.filter(r => r.status !== 'same');
+  assert.equal(changed.length, 1);
+  assert.equal(changed[0], rows[0]);
+  assert.equal(changed[0].part, 'preamble'); assert.equal(changed[0].status, 'edited'); assert.equal(changed[0].reviewRequired, true);
+  assert.ok(changed[0].lh.includes('<del>1,000,000,000원')); assert.ok(changed[0].rh.includes('<ins>1,500,000,000원'));
+  assert.ok(changed[0].rh.includes('2026-09-30'));
+  assert.deepEqual(rows.slice(1).map(r => r.L.label), ['제1조', '제2조', '제3조']);
+  const same = core.align(A, core.parseArticles(cover('1,000,000,000', '2026-03-31')));
+  assert.ok(same.every(r => r.status === 'same')); assert.equal(same[0].part, 'preamble');
+  assert.equal(core.align(A, core.parseArticles('제1조(목적) 이 계약의 목적을 정한다.'))[0].status, 'deleted');
+  assert.equal(core.align(core.parseArticles('제1조(목적) 이 계약의 목적을 정한다.'), A)[0].status, 'inserted');
+  assert.ok(core.align(core.parseArticles('\n제1조(목적) A'), core.parseArticles('제1조(목적) A')).every(r => r.part !== 'preamble'));
+});
+
+test('no visible character anywhere in a contract can change without a non-same row', () => {
+  const fixture = name => fs.readFileSync(path.join(__dirname, 'fixtures', name), 'utf8');
+  for (const [raw, step] of [[cover('1,000,000,000', '2026-03-31'), 1], ['민간건설공사 표준도급계약서\n계약금액: 금 일십억원\n\n' + fixture('construction-public.txt') + '\n[별첨] 산출내역서\n제1조(범위) 별첨 범위\n서명: 홍길동\n', 997]]) {
+    const A = core.parseArticles(raw);
+    for (let i = 0; i < raw.length; i += step) {
+      if (/[\s()]/.test(raw[i])) continue;
+      const rows = core.align(A, core.parseArticles(raw.slice(0, i) + '★' + raw.slice(i + 1)));
+      assert.ok(rows.some(r => r.status !== 'same'), `offset ${i}: ${JSON.stringify(raw.slice(Math.max(0, i - 15), i + 15))}`);
+    }
+  }
+});
+
+test('versions stored before the title fix still show a changed article 1 through the preamble', () => {
+  // 예전 파서는 표제 아래 제1조를 source.preamble에 넣은 채 작업 파일로 저장했다.
+  const stored = rate => Object.assign([art('제2조', '기간', ' 1년')], { source: { preamble: `공사도급계약서\n제1조(지체상금) ${rate}\n` } });
+  const rows = core.align(stored('1/1000'), stored('3/1000'));
+  assert.deepEqual(rows.map(r => r.status), ['edited', 'same']);
+  assert.ok(rows[0].rh.includes('<ins>3/1000'));
+  assert.deepEqual(core.align([art('제1조', '목적', '본문')], [art('제1조', '목적', '본문')]).map(r => [r.part, r.status]), [[undefined, 'same']]);
+});
+
+test('review keeps the chosen preamble as source text and never turns it into an article', () => {
+  const A = core.parseArticles(cover('1,000,000,000', '2026-03-31')), B = core.parseArticles(cover('1,500,000,000', '2026-09-30'));
+  const rows = core.align(A, B);
+  for (const [choice, expected] of [[{}, B.source.preamble], [{ 0: 'L' }, A.source.preamble], [{ 0: 'X' }, '']]) {
+    const review = core.buildReview(rows, choice);
+    assert.deepEqual(review.articles.map(a => a.label), ['제1조', '제2조', '제3조']);
+    assert.equal(review.articles.source.preamble, expected);
+    assert.ok(!review.issues.some(i => i.code === 'dangling-reference' || i.code === 'duplicate-label'));
+  }
+  assert.ok(core.buildReview(rows).issues.some(i => i.code === 'alignment-review-required' && i.row === 0));
+});
+
+test('preamble survives the oversized-alignment fallback and is marked as not compared in override mode', () => {
+  const many = Object.assign(Array.from({ length: 1001 }, (_, i) => art(`제${i + 1}조`, '제목', '본문')), { source: { preamble: '계약금액 1억원' } });
+  assert.equal(core.align(many, many)[0].part, 'preamble');
+  const body = core.parseArticles('신탁계약서 신탁특약에서 정하는 바\n제1조(목적) 본문'), special = core.parseArticles('특약사항\n제1조(변경) 본 계약 제1조를 변경한다.');
+  const rows = core.alignOverride(body, special), pre = rows.filter(r => r.part === 'preamble');
+  assert.equal(pre.length, 1); assert.equal(rows[0], pre[0]);
+  assert.equal(pre[0].evidence.type, 'not-compared'); assert.equal(pre[0].status, 'review'); assert.equal(pre[0].reviewRequired, true);
+  assert.equal(pre[0].L.text, body.source.preamble); assert.equal(pre[0].R.text, special.source.preamble);
+  assert.deepEqual(rows.slice(1).map(r => [r.L.label, r.R.label]), [['제1조', '제1조']]);
+});

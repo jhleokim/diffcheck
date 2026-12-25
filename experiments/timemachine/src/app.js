@@ -1,7 +1,7 @@
 const DATA = __DATA__;
 const $ = id => document.getElementById(id);
 
-const {sim,align,alignOverride,esc,wdiff,parseArticles,scanBlanks,scanRefs,scanScope,delegated,buildReview}=DiffcheckCore;
+const {sim,preambleOf,align,alignOverride,esc,wdiff,parseArticles,scanBlanks,scanRefs,scanScope,delegated,buildReview}=DiffcheckCore;
 const W=DiffcheckWorkspace;
 let workspace=W.create(DATA), localStore=null, storageProblem="", ready=false;
 try { localStore=window.localStorage; const saved=W.load(localStore); if(saved)workspace=saved; }
@@ -77,9 +77,11 @@ function persistWorkspace(){
  catch(e){storageProblem=e.message;$("saveStatus").textContent="자동저장 불가 · 작업 파일 저장 필요";}
  $("saveStatus").title=storageProblem||"현재 브라우저에만 저장됩니다. 중요한 작업은 파일로 백업하세요.";
 }
+/* 예전 판독 규칙으로 조를 나눠 저장한 회차인지. 채택 선택이 조 순번에 묶여 있어 저장된 조 구분은 바꾸지 않고 알리기만 한다. */
+function parsedDifferently(v){const s=v.source;return !!s&&typeof s.raw==="string"&&!s.derived&&parseArticles(s.raw).length!==v.articles.length;}
 function loadSet(i){
  if(VS.length)captureWorkspace();SETI=i;const st=workspace.sets[i];MODE=st.mode;VS=st.versions;
- VS.forEach(v=>{v.articles.warn=v.warnings||[];v.articles.source=v.source||null;});
+ VS.forEach(v=>{v.articles.warn=v.warnings||[];v.articles.source=v.source||null;v.outdated=parsedDifferently(v);});
  const view=st.view;L=Math.max(0,VS.findIndex(v=>v.id===view.leftId));
  R=VS.findIndex(v=>v.id===view.rightId);if(R<0)R=Math.min(1,VS.length-1);
  opened=new Set();merge=new Map(Object.entries(st.choices));tab=view.tab;checkSide=view.checkSide;hover=-1;
@@ -91,14 +93,14 @@ const LABELS={
  version:{SYM:{same:"=",moved:"⇅",edited:"~",inserted:"+",deleted:"−",review:"?"},NAME:{same:"동일",moved:"번호 이동 · 참조 검토",edited:"내용 변경",inserted:"신설",deleted:"삭제",review:"정렬 확인 필요"},fold:"same",foldText:n=>"동일한 조 "+n+"개",voidL:"이 버전에 없음",voidR:"삭제됨"},
  override:{SYM:{same:"↔",moved:"↔",edited:"↔",inserted:"?",deleted:"?",unmet:"!",review:"?"},NAME:{same:"대응 관계 검토",moved:"대응 관계 검토",edited:"대응 관계 검토",inserted:"본문 대응 미확인",deleted:"대응 특약 미확인",unmet:"위임 대응 미확인 후보",review:"유사도 후보 · 확인 필요"},fold:"never-auto-fold-unresolved",foldText:n=>"검토한 조 "+n+"개",voidL:"본문 대응 미확인",voidR:"특약 대응 미확인"}
 };
-function evidenceLabel(r){return ({"explicit-reference":"명시 인용","manual-link":"사용자 연결","manual-none":"대응 없음 사용자 확인","similarity-candidate":"유사도 후보","unresolved":"대응 미확인"})[r.evidence?.type]||NAME()[r.status]||"검토 필요";}
+function evidenceLabel(r){return ({"explicit-reference":"명시 인용","manual-link":"사용자 연결","manual-none":"대응 없음 사용자 확인","similarity-candidate":"유사도 후보","unresolved":"대응 미확인","not-compared":"서문·표지 · 대조하지 않음"})[r.evidence?.type]||NAME()[r.status]||"검토 필요";}
 let MODE="version";
 const SYM=()=>LABELS[MODE].SYM, NAME=()=>LABELS[MODE].NAME;
 
 /* ═══ 4. 렌더 ═══ */
 function recompute(){
  rows=MODE==="override"?alignOverride(VS[L].articles,VS[R].articles,currentLinks()):align(VS[L].articles,VS[R].articles);
- if(MODE==="override")rows.forEach(r=>{if(!r.R&&delegated(r.L))r.status="unmet";});
+ if(MODE==="override")rows.forEach(r=>{if(!r.R&&r.part!=="preamble"&&delegated(r.L))r.status="unmet";});
 }
 
 function render(){
@@ -143,7 +145,7 @@ function renderHead(){
     : `<span class="t-del">−${st.deleted||0}</span>`+
       `<span class="t-add">+${st.inserted||0}</span>`+
       `<span class="t-mod">~${(st.edited||0)+(st.moved||0)}</span>`;
-  const pairs=rows.filter(r=>r.L&&r.R);
+  const pairs=rows.filter(r=>r.L&&r.R&&r.evidence.type!=="not-compared");
   const ver=pairs.filter(r=>r.L.uid&&r.R.uid);
   const ok=ver.filter(r=>r.L.uid===r.R.uid).length;
   const a=$("acc");
@@ -155,21 +157,23 @@ function rowHTML(r,i){
   const long=d=>d&&d.text.length>190;
   const bad=(r.L&&r.R&&r.L.uid&&r.R.uid&&r.L.uid!==r.R.uid);
   const cell=(side,d,html)=> d
-    ? `<div class="cell ${side}" data-row="${i}"><div><span class="ano">${esc(d.label)}</span><span class="atl">${esc(d.title)}</span></div>`+
+    ? `<div class="cell ${side}" data-row="${i}"><div><span class="ano">${esc(d.label)}</span><span class="atl">${esc(r.evidence.type==="not-compared"?"대조하지 않음":d.title)}</span></div>`+
       `<div class="atx${long(d)?" clamp":""}">${html||esc(d.text)}</div></div>`
     : side==="r"&&r.status==="unmet"
     ? `<div class="cell r void hint" data-row="${i}"><span class="voidm">대응 특약을 확인하지 못함</span>`+
       `<span class="hintm">본문에 특약을 언급한 자리입니다. <b>위임 범위와 대응 조항을 직접 확인하세요.</b><br>`+
       `연결 실패만으로 특약 부재나 법적 효과를 확정할 수 없습니다</span></div>`
-    : `<div class="cell ${side} void" data-row="${i}"><span class="voidm">${side==="r"?LABELS[MODE].voidR:LABELS[MODE].voidL}</span></div>`;
+    : `<div class="cell ${side} void" data-row="${i}"><span class="voidm">${r.part==="preamble"?"서문·표지 없음":side==="r"?LABELS[MODE].voidR:LABELS[MODE].voidL}</span></div>`;
   const hi = MODE!=="override";   // 특약은 본문을 고친 게 아니라 새로 쓴 것이라 어절 diff가 의미 없다
   return cell("l",r.L,hi?r.lh:null)+
     `<div class="gut s-${r.status}" data-row="${i}" title="${esc(evidenceLabel(r))}${bad?" · 정렬 검수 필요":""}">`+
-    `<span class="sym">${SYM()[r.status]}</span>${r.L&&r.R?`<span>${r.score.toFixed(2)}</span>`:""}</div>`+
+    `<span class="sym">${SYM()[r.status]}</span>${r.L&&r.R&&r.evidence.type!=="not-compared"?`<span>${r.score.toFixed(2)}</span>`:""}</div>`+
     cell("r",r.R,hi?r.rh:null);
 }
 function renderRows(){
   const g=$("grid"); const out=[]; let run=[];
+  [...new Set([VS[L],VS[R]])].filter(v=>v.outdated).forEach(v=>out.push(`<div class="fold pin"><button type="button" disabled>⚠ ${esc(v.label)} · 예전 규칙으로 읽어 일부 조가 서문이나 앞 조에 붙어 있습니다`+
+    `<span style="opacity:.7">원본 파일을 다시 추가하면 나뉩니다</span></button></div>`));
   // 위임 미이행은 "변화가 없어서" 눈에 안 띄는 항목이다. 접기 대상에서 빼는 것만으로는
   // 부족해서 최상단으로 끌어올린다. 인덱스는 data-row로 박히므로 순서를 바꿔도 트래킹은 유지된다.
   const pin=rows.reduce((v,r,i)=>(r.status==="unmet"&&v.push(i),v),[]);
@@ -187,7 +191,7 @@ function renderRows(){
     run=[]; };
   const FOLD=LABELS[MODE].fold;
   rows.forEach((r,i)=>{ if(r.status==="unmet")return;         // 위에서 이미 올렸다
-    if(r.status===FOLD)run.push(i); else{flush();out.push(rowHTML(r,i));} });
+    if(r.status===FOLD&&r.part!=="preamble")run.push(i); else{flush();out.push(rowHTML(r,i));} });
   flush(); g.innerHTML=out.join("");
 }
 $("grid").addEventListener("click",e=>{
@@ -365,6 +369,7 @@ function renderInspector(){
     if(MODE==="override"){b.innerHTML=`<div class="ih">특약 대응 근거</div><div class="lt">${esc(evidenceLabel(r))}</div><p>${esc(r.evidence?.note||"연결은 법적 효과를 확정하지 않습니다.")}</p><div class="note">특약 연결 탭에서 1:N 대응을 직접 보정할 수 있습니다.</div>`;return;}
     const probe=r.R||r.L;
     const steps=VS.map(v=>{
+      if(r.part==="preamble")return {v,a:preambleOf(v.articles)};
       let best=null,bs=0;
       for(const a of v.articles){const s=sim(probe,a); if(s>bs){bs=s;best=a;}}
       return {v,a:bs>=0.55?best:null,s:bs};
@@ -381,7 +386,7 @@ function renderInspector(){
         `<span class="bar"><i style="width:${x.a?Math.round(x.a.text.length/mx*100):0}%"></i></span></div>`;
       if(x.a)prev=x.a; return row;
     }).join("");
-    b.innerHTML=`<div class="ih">조항 이력</div><div class="lt">${esc(probe.title)}</div>${html}`+
+    b.innerHTML=`<div class="ih">조항 이력</div><div class="lt">${esc(probe.title||probe.label)}</div>${html}`+
       `<div class="note">막대 길이 = 조문 분량. 색이 바뀐 회차가 그 조항이 실제로 손대진 지점입니다.</div>`;
     return;
   }
@@ -428,7 +433,7 @@ function renderInspector(){
       `</div></div>`;
   }).join("");
   b.innerHTML=`<div class="ih">검토본 만들기 · 변경 ${chg.length}건</div>`+
-    (chg.length?list:`<div class="iempty">두 버전이 동일합니다.</div>`)+
+    (chg.length?list:`<div class="iempty">두 버전의 추출 본문이 동일합니다. 서식·그림과 Word 머리말·꼬리말·각주는 비교하지 않습니다.</div>`)+
     `<div style="display:flex;gap:6px;margin-top:10px">`+
     `<button class="btn pri" id="btnMake" style="flex:1">검토본 생성</button>`+
     `<button class="btn" id="btnDocx" style="flex:1">계약서 추출</button></div>`+
@@ -456,7 +461,7 @@ function makeFinal(acceptWarnings=false){
   const n=VS.filter(v=>/^검토본/.test(v.label)).length+1;
   VS.push({id:"rev"+Date.now(),label:`검토본 ${n}차`,short:`검토${n}`,
     date:`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`,
-    actor:"검토",articles:arts,source:{...(arts.source||{}),preamble:VS[R].source?.preamble||""},warnings:[...(arts.warn||[])]});
+    actor:"검토",articles:arts,source:{...(arts.source||{})},warnings:[...(arts.warn||[])]});
   L=Math.max(0,VS.length-2); R=VS.length-1; opened=new Set(); render();
 }
 /* 어떤 버전이든 언제든 최종본으로 지정/해제 — 한 번에 하나만 */
@@ -533,14 +538,15 @@ function cmpRows(a,b){
   return rs.filter(r=>MODE==="override"||r.status!=="same").map(r=>{
     n++;
     const t=(r.R||r.L);
-    const reason=MODE==="override"?(evidenceLabel(r)+" · "+(r.evidence?.note||"법적 대체 효과는 별도 검토")):{inserted:"신설 조항 — 도입 취지와 법리 근거 확인 필요",
+    const preamble=r.part==="preamble";
+    const reason=MODE==="override"?(evidenceLabel(r)+" · "+(r.evidence?.note||"법적 대체 효과는 별도 검토")):preamble?"서문·표지 변경 — 당사자·금액·기간 등 조문 밖 내용 확인":{inserted:"신설 조항 — 도입 취지와 법리 근거 확인 필요",
       deleted:"삭제된 조항 — 삭제 사유와 대체 장치 확인 필요",
       edited:"본문 변경 — 변경된 어절의 의미 변화 검토",
       moved:"조 번호 이동 — 내용 동일, 인용 조문 정합성 확인"}[r.status];
     return {no:`${MODE==="override"?"E":({inserted:"A",deleted:"B",edited:"C",moved:"D",review:"R"}[r.status]||"R")}-${n}`,
-      clause:`${t.label} ${t.title}`,
-      before:r.L?`${r.L.label} ${r.L.title}\n${r.L.text}`:"(해당 조항 없음)",
-      after:r.R?`${r.R.label} ${r.R.title}\n${r.R.text}`:(MODE==="override"?"(대응 특약 미확인)":"(삭제됨)"),
+      clause:`${t.label} ${t.title}`.trim(),
+      before:r.L?`${r.L.label} ${r.L.title}\n${r.L.text}`:preamble?"(서문·표지 없음)":"(해당 조항 없음)",
+      after:r.R?`${r.R.label} ${r.R.title}\n${r.R.text}`:preamble?"(서문·표지 없음)":(MODE==="override"?"(대응 특약 미확인)":"(삭제됨)"),
       reason, status:r.status};
   });
 }
@@ -570,7 +576,7 @@ async function exportContract(arts){
   // "최종본"이라 부르지 않는다 — 무엇이 최종이 될지는 검토가 끝나야 안다(설계 §7.7).
   const xml=para("계약서 검토본 · 원래 조 번호 유지",{b:true,sz:32,align:"center"})+
     para(`diffcheck 검토 결과 · ${arts.length}개 조 · 원본 서식을 재현한 문서가 아닙니다`,{sz:16,color:"666666",align:"center"})+para("")+
-    (VS[R].source?.preamble?para(VS[R].source.preamble)+para(""):"")+
+    (arts.source?.preamble?para(arts.source.preamble)+para(""):"")+
     arts.map(a=>para(`${a.label}(${a.title})`,{b:true,sz:20})+para(a.text,{sz:18})+para("")).join("");
   let blob; try{ blob=await docxBlob(xml,false); }
   catch(e){ openModal("err",{title:e.title||"추출 실패",msg:e.message,name:"계약서.docx"}); return; }
