@@ -51,6 +51,15 @@ test('REAL SOURCE: construction subarticle and nested trust heading remain disti
   assert.equal(trust.find(a => normalizeLabel(a.label) === '제13조').title, '채권(채무) 상환의 정의');
 });
 
+// The fixtures start at article 1. Contracts arrive with a title and cover, so the title is put back here.
+for (const corpus of manifest.corpora) test('REAL TITLE: ' + corpus.id + ' keeps every article when the document title is present', () => {
+  const body = fs.readFileSync(path.join(dir, corpus.file), 'utf8');
+  const expected = corpus.expected.map(a => [a.label, a.title]);
+  const headings = raw => core.parseArticles(raw).map(a => [normalizeLabel(a.label), a.title.trim()]);
+  for (const title of ['민간건설공사 표준도급계약서\n\n', '토지신탁계약서\n', '이용약관\r\n']) assert.deepEqual(headings(title + body), expected, title.trim());
+  if (corpus.extractedOriginal) assert.deepEqual(headings(fs.readFileSync(path.join(root, corpus.extractedOriginal), 'utf8')), expected, 'full extraction with cover and annexes');
+});
+
 // GENERATED behavior examples, NOT real project special agreements.
 test('SYNTHETIC ONLY: one original article links to multiple special articles', () => {
   const A = core.parseArticles('제1조(비용) 비용을 정한다.');

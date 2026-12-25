@@ -246,6 +246,17 @@
     }
     return null;
   }
+  // 외부 문서 이름으로 끝난 윗줄에서 이어진 문장의 꼬리. 줄 처음에 와도 조 제목이 아니다.
+  const WRAPPED_CITATION = /^[ \t]*(?:[,·ㆍ]|(?:및|또는|내지)\s|(?:의\s*)?규정(?:에|을)|제\s*\d+\s*[항호])/;
+  // 표제·장 제목처럼 홀로 선 줄 바로 아래인지 본다. 줄바꿈된 문장이면 윗줄 어딘가에 쉼표나 조사가 남는다.
+  function belowStandaloneLine(above) {
+    const lines = above.split(/\r\n|\r|\n/); lines.pop();
+    let line = lines.pop();
+    if (!line.trim() || /^\s*제\s*\d+\s*[편장절관]/.test(line)) return true;
+    for (; line !== undefined && line.trim() && !/[.。]\s*$/.test(line); line = lines.pop())
+      if (line.length > 60 || /[,;，；]|(?:[은는을를]|하여|따라)(?:\s|$)/.test(line)) return false;
+    return true;
+  }
   function parseArticles(raw) {
     const text = str(raw), warn = [], hits = [], quoted = quoteRanges(text); let quoteAt = 0;
     if (quoted.unclosed) warn.push('닫히지 않은 인용부호가 있습니다. 조문 경계를 확인하세요.');
@@ -256,12 +267,17 @@
       const titleMatch = balancedHeading(text, labelEnd);
       const headingEnd = labelEnd + (titleMatch ? titleMatch[0].length : 0);
       const lineStart = Math.max(text.lastIndexOf('\n', start - 1), text.lastIndexOf('\r', start - 1)) + 1;
-      const atLineStart = /^[ \t]*$/.test(text.slice(lineStart, start));
+      const atLineStart = /^\s*$/.test(text.slice(lineStart, start));
       if (!titleMatch && !atLineStart) continue;
       while (quoteAt < quoted.ranges.length && quoted.ranges[quoteAt][1] <= start) quoteAt++;
       const inQuote = quoteAt < quoted.ranges.length && quoted.ranges[quoteAt][0] <= start && quoted.ranges[quoteAt][1] > start;
-      const kind = contextKind(text.slice(Math.max(0, start - 160), start));
+      let kind = contextKind(text.slice(Math.max(0, start - 160), start));
       const after = text.slice(headingEnd);
+      // 윗줄이 '계약서·약관·기준'으로 끝나도 줄 처음의 조 제목은 인용이 아니다. 문장이 줄바꿈된 흔적이 있을 때만 인용으로 남긴다.
+      if (kind && atLineStart && !WRAPPED_CITATION.test(after)) {
+        const titled = /^[ \t]*[(（【〔［\[<〈]/.test(text.slice(labelEnd, labelEnd + 20));
+        if (titled || belowStandaloneLine(text.slice(Math.max(0, lineStart - 400), lineStart))) kind = null;
+      }
       const citationSuffix = /^(?:에(?:도|서|\s*따|\s*의|\s*정|\s*규)|의(?!\s*\d)|을|를|과|와|부터|까지|내지|및|제\s*\d+\s*[항호])/.test(after);
       if (inQuote || kind || citationSuffix) {
         if (titleMatch || atLineStart) warn.push(`인용 조문 후보를 경계에서 제외하고 원문에 보존했습니다: ${labelOf(m[0])} (위치 ${start})`);

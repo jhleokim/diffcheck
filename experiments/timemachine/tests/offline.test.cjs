@@ -48,7 +48,7 @@ function harness() {
     let VS=[], R=0, MODE='version';
     ${readers}\n${exports}\n
     globalThis.appApi={xmlText,needZip,readHwpx,readDocx,readContract,para,docxBlob,cmpRows,exportContract,exportCompare,
-      parseArticles, setVersions(v,r=0){VS=v;R=r;}};`, context, {filename:'actual-app-readers-exports.js', timeout:5000});
+      parseArticles, setVersions(v,r=0){VS=v;R=r;}, versions(){return VS;}};`, context, {filename:'actual-app-readers-exports.js', timeout:5000});
   return {api:context.appApi, zip:context.JSZip, context, requests, saves, modals};
 }
 const xmlEscape = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[c]));
@@ -66,17 +66,16 @@ function version(articles, label='원문 보존 회차') {
 function fakeFile(name, bytes) {
   return {name, arrayBuffer:async () => Uint8Array.from(bytes).buffer};
 }
-async function fixtureDocx(h) {
+async function fixtureDocx(h, lines=paragraphLines) {
   const z = new h.zip();
   z.file('[Content_Types].xml', '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
   z.file('_rels/.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
-  z.file('word/document.xml', '<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' + paragraphLines.map(p => `<w:p><w:r><w:t xml:space="preserve">${xmlEscape(p)}</w:t></w:r></w:p>`).join('') + '</w:body></w:document>');
+  z.file('word/document.xml', '<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' + lines.map(p => `<w:p><w:r><w:t xml:space="preserve">${xmlEscape(p)}</w:t></w:r></w:p>`).join('') + '</w:body></w:document>');
   return z.generateAsync({type:'uint8array', compression:'DEFLATE'});
 }
-async function fixtureHwpx(h) {
+async function fixtureHwpx(h, sections=[[10, paragraphLines.slice(5)], [2, paragraphLines.slice(3,5)], [0, paragraphLines.slice(0,3)]]) {
   const z = new h.zip();
   z.file('mimetype', 'application/hwp+zip');
-  const sections = [[10, paragraphLines.slice(5)], [2, paragraphLines.slice(3,5)], [0, paragraphLines.slice(0,3)]];
   for (const [n, lines] of sections) z.file(`Contents/section${n}.xml`, '<?xml version="1.0" encoding="UTF-8"?><hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">' + lines.map(p => `<hp:p><hp:run><hp:t>${xmlEscape(p)}</hp:t></hp:run></hp:p>`).join('') + '</hs:sec>');
   z.file('Contents/header.xml', '<hp:t>NOT_SECTION_HEADER</hp:t>');
   z.file('Contents/section1.xml.bak', '<hp:t>NOT_SECTION_BACKUP</hp:t>');
@@ -220,6 +219,18 @@ for (const format of ['hwpx','docx']) test(`actual ${format.toUpperCase()} impor
   const roundtrip=await h.api.readDocx(exported.bytes);
   assertArticles(h.api.parseArticles(roundtrip));
   assert.ok(roundtrip.includes(preamble));
+});
+
+for (const format of ['hwpx','docx']) test(`actual ${format.toUpperCase()} import keeps article 1 directly under the contract title`, {timeout:15000}, async () => {
+  const h=harness();
+  const load=async rate => {
+    const lines=['공사도급계약서',`제1조(지체상금)`,`지체상금률은 ${rate}로 한다.`,'제2조(기간)','1년','제3조(관할)','서울중앙지방법원'];
+    return h.api.parseArticles(await h.api.readContract(fakeFile('계약.'+format,await (format==='hwpx'?fixtureHwpx(h,[[0,lines]]):fixtureDocx(h,lines)))));
+  };
+  h.api.setVersions([version(await load('1/1000'),'전'),version(await load('3/1000'),'후')],1);
+  const data=h.api.cmpRows(...h.api.versions());
+  assert.deepEqual(Array.from(data,d=>[d.clause,d.status]),[['제1조 지체상금','edited']]);
+  assert.match(data[0].before,/1\/1000/);assert.match(data[0].after,/3\/1000/);
 });
 
 test('actual comparison export contains full original before/after bodies and labels in OOXML table', {timeout:15000}, async () => {

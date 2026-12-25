@@ -294,3 +294,46 @@ test('nested and fullwidth title parentheses retain exact body boundaries', () =
     lossless(raw, a);
   }
 });
+
+test('a document title or chapter heading on the line above never hides the article below it', () => {
+  const labels = arts => arts.map(a => a.label.replace(/\s/g, ''));
+  for (const title of ['공사도급계약서', '민간건설공사\n표준도급계약서', '부동산담보신탁계약서', '서비스 이용약관', '취업규칙', '「공사도급계약서」', '제1장 지급기준'])
+    for (const gap of ['\n', '\r\n', '\n\n', '\n  ', '\n\u3000']) for (const heading of ['제1조(목적)', '제 1 조 (목적)', '제1조【목적】', '제1조 목적']) {
+      const raw = title + gap + heading + '\n지체상금률은 1/1000이다.\n제2조(기간) 1년\n';
+      const arts = core.parseArticles(raw);
+      assert.deepEqual(labels(arts), ['제1조', '제2조'], JSON.stringify(raw));
+      assert.ok(!arts.warn.some(w => w.includes('인용 조문 후보')), JSON.stringify(raw));
+      lossless(raw, arts);
+    }
+  // 본문 중간의 장 제목, 명사로 끝난 목록·별첨 표제 다음의 조도 같은 규칙을 쓴다.
+  const raw = '제1조(정의) 다음과 같다.\n1. 관계 법령\n2. 발주처 지급기준\n제2조(대금) 10억원\n제2장 하자담보 기준\n제3조(하자) 2년.\n[별첨5] 신탁특약 운영규정\n제1조 적용';
+  const arts = core.parseArticles(raw);
+  assert.deepEqual(labels(arts), ['제1조', '제2조', '제3조', '제1조']);
+  lossless(raw, arts);
+});
+
+test('changing article 1 right under the contract title is reported as a change', () => {
+  const doc = rate => `공사도급계약서\n\n제1조(지체상금) 지체상금률은 ${rate}로 한다.\n제2조(기간) 1년\n제3조(관할) 서울중앙지방법원`;
+  const rows = core.align(core.parseArticles(doc('1/1000')), core.parseArticles(doc('3/1000')));
+  const changed = rows.filter(r => r.status !== 'same');
+  assert.deepEqual(changed.map(r => [r.L.label, r.R.label, r.status]), [['제1조', '제1조', 'edited']]);
+  assert.ok(changed[0].rh.includes('<ins>3/1000'));
+});
+
+test('citations inside a sentence stay out of the boundaries even when the line wraps before them', () => {
+  for (const cited of [
+    '분쟁은 민법 제1조에 따른다.', '분쟁은 민법 제1조(법원)를 준용한다.', '「민법」 제1조(법원) 및 제2조(신의성실)에 따른다.',
+    '수급인은 건설산업기본법\n제28조(하자담보책임)에 따른 책임을 진다.',
+    '수급인은 건설산업기본법\n제28조(하자담보책임) 및 민법 제667조(수급인의 담보책임)에 따른다.',
+    '수급인은 건설산업기본법\n제28조(하자담보책임) 제1항에 따른다.',
+    '수급인은 건설산업기본법\n제28조(하자담보책임)의 규정에 의한다.', '수급인은 건설산업기본법\n제28조(하자담보책임) 규정에 의한다.',
+    '수급인은 건설산업기본법\n제28조(하자담보책임), 제29조(하도급)를 지킨다.',
+    '도급인은 본 계약\n제3조 및 제4조에 따라 지급한다.', '도급인은 대금을 지급하고 신탁계약\n제15조 위반 시 해지한다.',
+    '도급인이 대금을 늦게\n지급하고 도급계약\n제15조 위반이 겹치면 해지한다.', '수급인은\n건설산업기본법\n제28조 위반 시 책임진다.'
+  ]) for (const eol of ['\n', '\r\n']) {
+    const raw = ('제1조(목적) 이 계약의 목적은 다음과 같다.\n' + cited + '\n제2조(효력) 끝').replace(/\n/g, eol);
+    const arts = core.parseArticles(raw);
+    assert.deepEqual(arts.map(a => a.label), ['제1조', '제2조'], JSON.stringify(cited));
+    lossless(raw, arts);
+  }
+});
